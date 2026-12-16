@@ -17,7 +17,7 @@ Modular, pure-Rust client library and CLI for Apple iCloud webservices.
 - `contacts`: list contacts, MeCard
 - `calendar`: calendars, events, `add`, `delete`
 - `hidemyemail`: list, generate, reserve, deactivate, reactivate, delete
-- `drive`: `ls`, `download`, `upload`, `mkdir`, `delete`
+- `drive`: `ls`, `download`, `upload`, `sync` (two-way incremental folder sync with `--watch`, `--delete`, `--dry-run`, conflict copies), `mkdir`, `delete`
 - `photos`: `albums`, `list --album`, `download`, `upload`, `delete`
 - `reminders`: `lists`, `list`, `add`, `complete`, `delete` (native topotext CRDT)
 - `notes`: `folders`, `list`, `read`, `create --attach <IMG|AUDIO>`, `attach`, `delete` (native `NoteStoreProto` + CloudKit `Media`/`Attachment`)
@@ -37,6 +37,7 @@ icloud-rs -u you@icloud.com doctor
 icloud-rs -u you@icloud.com --json devices list --locate
 icloud-rs -u you@icloud.com --json account storage
 icloud-rs -u you@icloud.com drive upload ./Report.pdf /Documents
+icloud-rs -u you@icloud.com drive sync ~/iCloudDrive / --watch --interval 15
 icloud-rs -u you@icloud.com notes create --title "Idea" --body "Hello" --attach ./photo.png --attach ./voice.m4a
 icloud-rs -u you@icloud.com mail send --to friend@example.com --subject "Hi" --body "Hello" --attach ./file.txt
 
@@ -54,7 +55,7 @@ Debug logging is **disabled by default**. Pass `-v` / `--verbose` (or set `ICLOU
 
 ```bash
 makepkg -Cf --clean
-sudo pacman -U icloud-rs-0.1.1-1-x86_64.pkg.tar.zst
+sudo pacman -U icloud-rs-0.1.2-1-x86_64.pkg.tar.zst
 ```
 
 ## License

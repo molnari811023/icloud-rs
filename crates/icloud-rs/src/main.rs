@@ -89,8 +89,8 @@ enum Commands {
         #[command(subcommand)]
         action: HideMyEmailCmd,
     },
-    /// Browse, download, upload, create folders, and delete items in iCloud Drive
-    #[command(after_help = "Examples:\n  icloud-rs -u you@icloud.com drive ls /\n  icloud-rs -u you@icloud.com drive download /Report.pdf ./Report.pdf\n  icloud-rs -u you@icloud.com drive upload ./Report.pdf /Documents\n  icloud-rs -u you@icloud.com drive mkdir / Backups\n  icloud-rs -u you@icloud.com drive delete /Old.txt")]
+    /// Browse, download, upload, two-way sync, create folders, and delete items in iCloud Drive
+    #[command(after_help = "Examples:\n  icloud-rs -u you@icloud.com drive ls /\n  icloud-rs -u you@icloud.com drive download /Report.pdf ./Report.pdf\n  icloud-rs -u you@icloud.com drive upload ./Report.pdf /Documents\n  icloud-rs -u you@icloud.com drive sync ~/iCloudDrive / --watch --interval 15\n  icloud-rs -u you@icloud.com drive mkdir / Backups\n  icloud-rs -u you@icloud.com drive delete /Old.txt")]
     Drive {
         #[command(subcommand)]
         action: DriveCmd,
@@ -298,6 +298,32 @@ enum DriveCmd {
     Delete {
         /// Remote file or folder path
         remote_path: String,
+    },
+    /// Two-way incremental sync between a local folder and an iCloud Drive folder
+    Sync {
+        /// Local directory to keep in sync
+        local_dir: PathBuf,
+        /// Remote iCloud Drive folder (default: /)
+        #[arg(default_value = "/")]
+        remote_folder: String,
+        /// Sync direction: both (default), up (local -> iCloud), or down (iCloud -> local)
+        #[arg(long, default_value = "both")]
+        direction: String,
+        /// Propagate deletions detected since the previous sync pass
+        #[arg(long)]
+        delete: bool,
+        /// Preview planned sync actions without modifying any files
+        #[arg(long)]
+        dry_run: bool,
+        /// Keep running continuously, polling every --interval seconds (Ctrl-C to stop)
+        #[arg(long)]
+        watch: bool,
+        /// Polling interval in seconds when --watch is enabled (min 5)
+        #[arg(long, default_value_t = 15)]
+        interval: u64,
+        /// Exclude filename/path or suffix glob like '*.tmp' (repeatable)
+        #[arg(long)]
+        exclude: Vec<String>,
     },
 }
 
@@ -1012,6 +1038,65 @@ async fn main() -> Result<()> {
                     let res = svc.delete(&remote_path).await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
+                DriveCmd::Sync {
+                    local_dir,
+                    remote_folder,
+                    direction,
+                    delete,
+                    dry_run,
+                    watch,
+                    interval,
+                    exclude,
+                } => {
+                    use icloud_rs::services::drive_sync::{
+                        SyncDirection, SyncOptions, sync_once, watch_sync,
+                    };
+                    let dir = match direction.to_ascii_lowercase().as_str() {
+                        "both" => SyncDirection::Both,
+                        "up" => SyncDirection::Up,
+                        "down" => SyncDirection::Down,
+                        other => {
+                            anyhow::bail!(
+                                "invalid --direction '{other}' (expected: both, up, or down)"
+                            );
+                        }
+                    };
+                    let opts = SyncOptions {
+                        direction: dir,
+                        delete,
+                        dry_run,
+                        excludes: exclude,
+                        ..Default::default()
+                    };
+                    let json_out = cli.json;
+                    if watch {
+                        if !json_out {
+                            println!(
+                                "Watching {} <-> iCloud:{} every {}s (Ctrl-C to stop)...",
+                                local_dir.display(),
+                                remote_folder,
+                                interval.max(5)
+                            );
+                        }
+                        watch_sync(&svc, &local_dir, &remote_folder, &opts, interval, |rep| {
+                            if json_out {
+                                if let Ok(s) = serde_json::to_string(rep) {
+                                    println!("{s}");
+                                }
+                            } else if rep.has_changes() || !rep.errors.is_empty() {
+                                print_sync_report(rep);
+                            }
+                        })
+                        .await?;
+                    } else {
+                        let rep = sync_once(&svc, &local_dir, &remote_folder, &opts).await?;
+                        if json_out {
+                            println!("{}", serde_json::to_string_pretty(&rep)?);
+                        } else {
+                            print_sync_report(&rep);
+                        }
+                    }
+                }
             }
         }
         Commands::Photos { action } => {
@@ -1378,4 +1463,40 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn print_sync_report(rep: &icloud_rs::services::drive_sync::SyncReport) {
+    let prefix = if rep.dry_run { "[dry-run] " } else { "" };
+    for p in &rep.created_local_dirs {
+        println!("{prefix}+ mkdir local:  {p}");
+    }
+    for p in &rep.created_remote_dirs {
+        println!("{prefix}+ mkdir remote: {p}");
+    }
+    for p in &rep.uploaded {
+        println!("{prefix}^ uploaded:     {p}");
+    }
+    for p in &rep.downloaded {
+        println!("{prefix}v downloaded:   {p}");
+    }
+    for p in &rep.deleted_local {
+        println!("{prefix}- deleted local:  {p}");
+    }
+    for p in &rep.deleted_remote {
+        println!("{prefix}- deleted remote: {p}");
+    }
+    for p in &rep.conflicts {
+        println!("{prefix}! conflict:     {p}");
+    }
+    for e in &rep.errors {
+        eprintln!("{prefix}ERROR: {e}");
+    }
+    println!(
+        "{prefix}Sync summary: {} uploaded, {} downloaded, {} conflicts, {} unchanged, {} errors.",
+        rep.uploaded.len(),
+        rep.downloaded.len(),
+        rep.conflicts.len(),
+        rep.unchanged,
+        rep.errors.len()
+    );
 }

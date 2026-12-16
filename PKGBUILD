@@ -2,7 +2,7 @@
 # Note: build from the repository root (makepkg -Cf --clean).
 
 pkgname=icloud-rs
-pkgver=0.1.1
+pkgver=0.1.2
 pkgrel=1
 pkgdesc="Modular native Rust CLI and library for Apple iCloud webservices"
 arch=('x86_64')

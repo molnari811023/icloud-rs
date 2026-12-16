@@ -6,6 +6,7 @@ pub mod contacts;
 pub mod devices;
 pub mod doctor;
 pub mod drive;
+pub mod drive_sync;
 pub mod hidemyemail;
 pub mod invites;
 pub mod mail;
