@@ -32,14 +32,21 @@ pub struct FindMyDevice {
 
 pub struct DevicesService<'a> {
     http: &'a IcloudHttp,
+    apple_id: String,
     service_root: String,
     params: Vec<(String, String)>,
 }
 
 impl<'a> DevicesService<'a> {
-    pub fn new(http: &'a IcloudHttp, service_root: &str, params: Vec<(String, String)>) -> Self {
+    pub fn new(
+        http: &'a IcloudHttp,
+        apple_id: &str,
+        service_root: &str,
+        params: Vec<(String, String)>,
+    ) -> Self {
         Self {
             http,
+            apple_id: apple_id.to_string(),
             service_root: service_root.trim_end_matches('/').to_string(),
             params,
         }
@@ -79,7 +86,30 @@ impl<'a> DevicesService<'a> {
         let mut status = resp.status().as_u16();
         if status == 450 {
             dlog!("devices", "Find My returned HTTP 450; refreshing session via accountLogin");
-            let _ = crate::auth::account_login_with_token(self.http, true).await?;
+            if let Err(err) = crate::auth::account_login_with_token(self.http, true).await {
+                dlog!("devices", "accountLogin refresh failed ({err}); trying keyring silent re-auth");
+                let pw = crate::session::get_keyring_password(&self.apple_id)
+                    .ok()
+                    .flatten();
+                match pw {
+                    Some(pw) => {
+                        match crate::auth::authenticate(self.http, &self.apple_id, Some(&pw), true)
+                            .await?
+                        {
+                            crate::auth::LoginOutcome::Authenticated(_) => {}
+                            crate::auth::LoginOutcome::TwoFactorRequired { delivery, .. } => {
+                                return Err(IcloudError::TwoFactorRequired { delivery });
+                            }
+                        }
+                    }
+                    None => {
+                        return Err(IcloudError::AuthRequired(format!(
+                            "Find My session expired — run 'icloud-rs -u {} auth login --force --save-password' for automatic renewal",
+                            self.apple_id
+                        )));
+                    }
+                }
+            }
             resp = self
                 .http
                 .send(

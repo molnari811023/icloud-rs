@@ -3,7 +3,7 @@
 
 pkgname=icloud-rs
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc="Modular native Rust CLI and library for Apple iCloud webservices"
 arch=('x86_64')
 url="https://github.com/molnari811023/icloud-rs"

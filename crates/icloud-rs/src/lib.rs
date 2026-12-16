@@ -219,7 +219,12 @@ impl IcloudClient {
 
     pub fn devices(&self) -> Result<DevicesService<'_>> {
         let url = self.webservice_url("findme")?;
-        Ok(DevicesService::new(&self.http, &url, self.base_params()))
+        Ok(DevicesService::new(
+            &self.http,
+            &self.apple_id,
+            &url,
+            self.base_params(),
+        ))
     }
 
     pub fn contacts(&self) -> Result<ContactsService<'_>> {
