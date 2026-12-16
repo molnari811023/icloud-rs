@@ -51,7 +51,25 @@ icloud-rs mail send --help
 
 Debug logging is **disabled by default**. Pass `-v` / `--verbose` (or set `ICLOUD_DEBUG=1`) to enable redacted debug logs to stderr and `~/.local/share/icloud-rs/logs/debug.log` (`0600`).
 
-## Arch Linux Package
+## Arch Linux Installation
+
+### Option 1: Install from `molnar-repo` (Recommended)
+
+Add the following section to `/etc/pacman.conf`:
+
+```ini
+[molnar-repo]
+SigLevel = Optional TrustAll
+Server = https://molnari811023.github.io/arch-repo/$arch
+```
+
+Then refresh and install:
+
+```bash
+sudo pacman -Sy icloud-rs
+```
+
+### Option 2: Build locally from source
 
 ```bash
 makepkg -Cf --clean
