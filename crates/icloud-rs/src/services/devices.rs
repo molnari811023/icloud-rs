@@ -137,33 +137,55 @@ impl<'a> DevicesService<'a> {
         }
         let mut val: Value = serde_json::from_str(&text)?;
 
-        if locate && let Some(server_ctx) = val.get("serverContext").cloned() {
+        if locate && val.get("serverContext").is_some() {
             let mut loc_ctx = client_ctx;
             loc_ctx["shouldLocate"] = json!(true);
             loc_ctx["selectedDevice"] = json!("all");
-            let refresh_json = json!({
-                "clientContext": loc_ctx,
-                "serverContext": server_ctx,
-                "isUpdatingAllLocations": true,
-            });
             let refresh_url = format!("{}/fmipservice/client/web/refreshClient", self.service_root);
-            let resp2 = self
-                .http
-                .send(
-                    Method::POST,
-                    &refresh_url,
-                    &self.query_refs(),
-                    None,
-                    Some(&refresh_json),
-                    None,
-                )
-                .await?;
-            let status2 = resp2.status().as_u16();
-            let text2 = resp2.text().await?;
-            if status2 < 400
-                && let Ok(v2) = serde_json::from_str::<Value>(&text2)
-            {
-                val = v2;
+
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                let Some(server_ctx) = val.get("serverContext").cloned() else {
+                    break;
+                };
+                let refresh_json = json!({
+                    "clientContext": loc_ctx,
+                    "serverContext": server_ctx,
+                    "isUpdatingAllLocations": true,
+                });
+                let resp2 = self
+                    .http
+                    .send(
+                        Method::POST,
+                        &refresh_url,
+                        &self.query_refs(),
+                        None,
+                        Some(&refresh_json),
+                        None,
+                    )
+                    .await?;
+                let status2 = resp2.status().as_u16();
+                let text2 = resp2.text().await?;
+                if status2 < 400
+                    && let Ok(v2) = serde_json::from_str::<Value>(&text2)
+                {
+                    val = v2;
+                } else {
+                    break;
+                }
+                let devices = parse_findmy_devices(&val);
+                let all_fresh = !devices.is_empty()
+                    && devices.iter().all(|d| {
+                        d.device_status == "200"
+                            && d.location.as_ref().is_some_and(|l| !l.is_old)
+                    });
+                if all_fresh {
+                    dlog!("devices", "Find My locate returned fresh data on attempt {}", attempt + 1);
+                    break;
+                }
+                dlog!("devices", "Find My locate attempt {} still stale; polling...", attempt + 1);
             }
         }
 

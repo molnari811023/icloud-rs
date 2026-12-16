@@ -105,12 +105,41 @@ impl IcloudHttp {
     }
 
     pub fn has_webauth_cookie(&self) -> bool {
-        let Ok(store) = self.cookie_store.lock() else {
-            return false;
-        };
+        self.cookie_value("X-APPLE-WEBAUTH-TOKEN")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn cookie_value(&self, name: &str) -> Option<String> {
+        let store = self.cookie_store.lock().ok()?;
         store
             .iter_any()
-            .any(|c| c.name() == "X-APPLE-WEBAUTH-TOKEN" && !c.value().is_empty())
+            .find(|c| c.name() == name && !c.value().is_empty())
+            .map(|c| c.value().to_string())
+    }
+
+    /// Execute a POST with raw bytes and an explicit Content-Type header (used for Drive/Photos uploads).
+    pub async fn post_bytes(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+        content_type: Option<&str>,
+        body: Vec<u8>,
+    ) -> Result<Response> {
+        dlog!("http", "--> POST {} ({} bytes)", url, body.len());
+        let mut req = self.client.post(url);
+        if !query.is_empty() {
+            req = req.query(query);
+        }
+        if let Some(ct) = content_type {
+            req = req.header("Content-Type", ct);
+        }
+        let resp = req.body(body).send().await?;
+        let status = resp.status();
+        dlog!("http", "<-- POST {} ({})", url, status.as_u16());
+        self.capture_response_headers(resp.headers());
+        self.persist()?;
+        Ok(resp)
     }
 
     pub fn build_auth_headers(&self, overrides: &[(&str, &str)]) -> Result<HeaderMap> {

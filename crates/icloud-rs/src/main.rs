@@ -77,8 +77,8 @@ enum Commands {
         #[command(subcommand)]
         action: ContactsCmd,
     },
-    /// Inspect calendars and upcoming events
-    #[command(after_help = "Examples:\n  icloud-rs -u you@icloud.com calendar calendars\n  icloud-rs -u you@icloud.com calendar events --days 30")]
+    /// Inspect and manage calendars and events
+    #[command(after_help = "Examples:\n  icloud-rs -u you@icloud.com calendar calendars\n  icloud-rs -u you@icloud.com calendar events --days 30\n  icloud-rs -u you@icloud.com calendar add --title \"Meeting\" --start \"2026-12-20 14:00\" --end \"2026-12-20 15:00\"\n  icloud-rs -u you@icloud.com calendar delete <CALENDAR_GUID> <EVENT_GUID>")]
     Calendar {
         #[command(subcommand)]
         action: CalendarCmd,
@@ -89,32 +89,32 @@ enum Commands {
         #[command(subcommand)]
         action: HideMyEmailCmd,
     },
-    /// Browse, download, create folders, and delete items in iCloud Drive
-    #[command(after_help = "Examples:\n  icloud-rs -u you@icloud.com drive ls /\n  icloud-rs -u you@icloud.com drive download /Report.pdf ./Report.pdf\n  icloud-rs -u you@icloud.com drive mkdir / Backups")]
+    /// Browse, download, upload, create folders, and delete items in iCloud Drive
+    #[command(after_help = "Examples:\n  icloud-rs -u you@icloud.com drive ls /\n  icloud-rs -u you@icloud.com drive download /Report.pdf ./Report.pdf\n  icloud-rs -u you@icloud.com drive upload ./Report.pdf /Documents\n  icloud-rs -u you@icloud.com drive mkdir / Backups\n  icloud-rs -u you@icloud.com drive delete /Old.txt")]
     Drive {
         #[command(subcommand)]
         action: DriveCmd,
     },
-    /// Browse and download iCloud Photos and albums
-    #[command(after_help = "Examples:\n  icloud-rs -u you@icloud.com photos albums\n  icloud-rs -u you@icloud.com photos list --limit 20\n  icloud-rs -u you@icloud.com photos download IMG_0004.HEIC ./IMG_0004.HEIC")]
+    /// Browse, download, upload, and delete iCloud Photos and albums
+    #[command(after_help = "Examples:\n  icloud-rs -u you@icloud.com photos albums\n  icloud-rs -u you@icloud.com photos list --album WhatsApp --limit 20\n  icloud-rs -u you@icloud.com photos download IMG_0004.HEIC ./IMG_0004.HEIC\n  icloud-rs -u you@icloud.com photos upload ./photo.jpg\n  icloud-rs -u you@icloud.com photos delete <RECORD_ID>")]
     Photos {
         #[command(subcommand)]
         action: PhotosCmd,
     },
-    /// Inspect iCloud Reminders lists and items
-    #[command(after_help = "Examples:\n  icloud-rs -u you@icloud.com reminders lists\n  icloud-rs -u you@icloud.com reminders list --include-completed")]
+    /// Inspect and manage iCloud Reminders lists and items
+    #[command(after_help = "Examples:\n  icloud-rs -u you@icloud.com reminders lists\n  icloud-rs -u you@icloud.com reminders list --include-completed\n  icloud-rs -u you@icloud.com reminders add \"Buy milk\" --due 2026-12-20\n  icloud-rs -u you@icloud.com reminders complete <REMINDER_ID>\n  icloud-rs -u you@icloud.com reminders delete <REMINDER_ID>")]
     Reminders {
         #[command(subcommand)]
         action: RemindersCmd,
     },
-    /// Inspect iCloud Notes folders and notes
-    #[command(after_help = "Examples:\n  icloud-rs -u you@icloud.com notes folders\n  icloud-rs -u you@icloud.com notes list --limit 50")]
+    /// Inspect, read, create, attach media, and delete iCloud Notes
+    #[command(after_help = "Examples:\n  icloud-rs -u you@icloud.com notes folders\n  icloud-rs -u you@icloud.com notes list --limit 50\n  icloud-rs -u you@icloud.com notes read \"Shopping List\"\n  icloud-rs -u you@icloud.com notes create --title \"Idea\" --body \"Write Rust CLI\" --attach ./photo.jpg --attach ./voice.m4a\n  icloud-rs -u you@icloud.com notes attach <NOTE_ID> ./photo.jpg\n  icloud-rs -u you@icloud.com notes delete <NOTE_ID>")]
     Notes {
         #[command(subcommand)]
         action: NotesCmd,
     },
-    /// Read iCloud Mail folders and messages
-    #[command(after_help = "Examples:\n  icloud-rs -u you@icloud.com mail folders\n  icloud-rs -u you@icloud.com mail messages --folder 31 --limit 25")]
+    /// Read, send, flag, and delete iCloud Mail messages
+    #[command(after_help = "Examples:\n  icloud-rs -u you@icloud.com mail folders\n  icloud-rs -u you@icloud.com mail messages --folder INBOX --limit 25\n  icloud-rs -u you@icloud.com mail read --folder INBOX 1\n  icloud-rs -u you@icloud.com mail send --to friend@example.com --subject \"Hi\" --body \"Hello\" --attach ./file.txt\n  icloud-rs -u you@icloud.com mail flag <MSG_ID> --flag flagged\n  icloud-rs -u you@icloud.com mail delete <MSG_ID>")]
     Mail {
         #[command(subcommand)]
         action: MailCmd,
@@ -200,6 +200,34 @@ enum CalendarCmd {
         #[arg(long, default_value_t = 14)]
         days: i64,
     },
+    /// Add a new calendar event
+    Add {
+        /// Event title
+        #[arg(long)]
+        title: String,
+        /// Start date/time ('YYYY-MM-DD HH:MM', 'YYYY-MM-DDTHH:MM', or 'YYYY-MM-DD')
+        #[arg(long)]
+        start: String,
+        /// Optional end date/time (defaults to +1 hour or +1 day for all-day)
+        #[arg(long)]
+        end: Option<String>,
+        /// Target calendar GUID or name (defaults to first writable calendar)
+        #[arg(long)]
+        calendar: Option<String>,
+        /// Optional event location
+        #[arg(long)]
+        location: Option<String>,
+        /// Mark as an all-day event
+        #[arg(long)]
+        all_day: bool,
+    },
+    /// Delete a calendar event by calendar GUID (pguid) and event GUID
+    Delete {
+        /// Calendar GUID (pguid from 'calendar events --json' or 'calendar calendars')
+        calendar_guid: String,
+        /// Event GUID (from 'calendar events --json')
+        event_guid: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -251,6 +279,14 @@ enum DriveCmd {
         /// Local destination file path
         dest: PathBuf,
     },
+    /// Upload a local file to an iCloud Drive folder
+    Upload {
+        /// Local file path to upload
+        local_path: PathBuf,
+        /// Remote destination folder (default: /)
+        #[arg(default_value = "/")]
+        remote_folder: String,
+    },
     /// Create a folder in iCloud Drive
     Mkdir {
         /// Remote parent folder path (e.g. /)
@@ -269,8 +305,11 @@ enum DriveCmd {
 enum PhotosCmd {
     /// List iCloud Photo albums
     Albums,
-    /// List recent iCloud Photos
+    /// List recent iCloud Photos (optionally filtered by album)
     List {
+        /// Filter by album name or ID (from 'photos albums')
+        #[arg(long)]
+        album: Option<String>,
         /// Maximum number of photos to return
         #[arg(long, default_value_t = 20)]
         limit: usize,
@@ -281,6 +320,16 @@ enum PhotosCmd {
         filename: String,
         /// Local destination file path
         dest: PathBuf,
+    },
+    /// Upload a local photo or video to iCloud Photos
+    Upload {
+        /// Local image or video file path
+        local_path: PathBuf,
+    },
+    /// Move a photo to Recently Deleted by record ID
+    Delete {
+        /// CloudKit record ID (from 'photos list')
+        record_id: String,
     },
 }
 
@@ -297,6 +346,36 @@ enum RemindersCmd {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Add a new reminder
+    Add {
+        /// Reminder title
+        title: String,
+        /// Optional notes/description
+        #[arg(long)]
+        notes: Option<String>,
+        /// Target reminder list ID (defaults to first list)
+        #[arg(long)]
+        list: Option<String>,
+        /// Optional due date (YYYY-MM-DD or RFC3339 timestamp)
+        #[arg(long)]
+        due: Option<String>,
+        /// Priority (0=none, 1=high, 5=medium, 9=low)
+        #[arg(long, default_value_t = 0)]
+        priority: i64,
+    },
+    /// Mark a reminder as completed (or uncompleted with --undo)
+    Complete {
+        /// Reminder record ID (from 'reminders list --json')
+        reminder_id: String,
+        /// Mark as not completed instead
+        #[arg(long)]
+        undo: bool,
+    },
+    /// Delete a reminder by record ID
+    Delete {
+        /// Reminder record ID (from 'reminders list --json')
+        reminder_id: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -312,6 +391,41 @@ enum NotesCmd {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Read full decoded body text of a note by ID or title
+    Read {
+        /// Note record ID or title (from 'notes list')
+        id_or_title: String,
+    },
+    /// Create a new note (with optional image/audio/file attachments)
+    Create {
+        /// Note title
+        #[arg(long)]
+        title: String,
+        /// Note body text
+        #[arg(long, default_value = "")]
+        body: String,
+        /// Optional target folder ID (defaults to DefaultFolder-CloudKit)
+        #[arg(long)]
+        folder: Option<String>,
+        /// Image, audio, or file attachment path (can be repeated)
+        #[arg(long)]
+        attach: Vec<PathBuf>,
+    },
+    /// Attach an image, audio recording, or file to an existing note
+    Attach {
+        /// Note record ID or title (from 'notes list')
+        note_id: String,
+        /// Local image, audio, or file path to attach
+        file: PathBuf,
+    },
+    /// Move a note to Recently Deleted (or permanently delete with --permanent)
+    Delete {
+        /// Note record ID (from 'notes list --json')
+        note_id: String,
+        /// Permanently mark as deleted instead of moving to Recently Deleted
+        #[arg(long)]
+        permanent: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -326,6 +440,54 @@ enum MailCmd {
         /// Maximum number of messages to return
         #[arg(long, default_value_t = 25)]
         limit: usize,
+    },
+    /// Download and read a full email message by folder and UID
+    Read {
+        /// Folder name or ID (from 'mail folders', e.g. INBOX or 31)
+        #[arg(long, default_value = "INBOX")]
+        folder: String,
+        /// Message UID (from 'mail messages')
+        uid: i64,
+    },
+    /// Send a new email message via iCloud Mail
+    Send {
+        /// Recipient email address (can be repeated)
+        #[arg(long, required = true)]
+        to: Vec<String>,
+        /// CC recipient email address (optional, repeatable)
+        #[arg(long)]
+        cc: Vec<String>,
+        /// Email subject
+        #[arg(long)]
+        subject: String,
+        /// Plain-text email body
+        #[arg(long)]
+        body: String,
+        /// Optional From address override (defaults to Apple ID)
+        #[arg(long)]
+        from: Option<String>,
+        /// File attachment path (can be repeated, max 20 MiB per file)
+        #[arg(long)]
+        attach: Vec<PathBuf>,
+    },
+    /// Set or clear a message flag (seen / flagged)
+    Flag {
+        /// Message identifier (from 'mail messages --json')
+        message_id: String,
+        /// Flag name: 'seen' or 'flagged'
+        #[arg(long, default_value = "seen")]
+        flag: String,
+        /// Clear the flag instead of setting it
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Move a message to Trash (or permanently delete with --permanent)
+    Delete {
+        /// Message identifier (from 'mail messages --json')
+        message_id: String,
+        /// Permanently destroy instead of moving to Trash
+        #[arg(long)]
+        permanent: bool,
     },
 }
 
@@ -706,12 +868,49 @@ async fn main() -> Result<()> {
                     } else {
                         for e in &events {
                             println!(
-                                "- {} | {} -> {}",
+                                "- {} | {} -> {} (pguid={} guid={})",
                                 e.title,
                                 e.start_date.as_deref().unwrap_or("-"),
-                                e.end_date.as_deref().unwrap_or("-")
+                                e.end_date.as_deref().unwrap_or("-"),
+                                e.pguid,
+                                e.guid
                             );
                         }
+                    }
+                }
+                CalendarCmd::Add {
+                    title,
+                    start,
+                    end,
+                    calendar,
+                    location,
+                    all_day,
+                } => {
+                    let res = svc
+                        .add_event(
+                            &title,
+                            &start,
+                            end.as_deref(),
+                            calendar.as_deref(),
+                            location.as_deref(),
+                            all_day,
+                        )
+                        .await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!("Added calendar event '{title}' starting {start}.");
+                    }
+                }
+                CalendarCmd::Delete {
+                    calendar_guid,
+                    event_guid,
+                } => {
+                    let res = svc.delete_event(&calendar_guid, &event_guid).await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!("Deleted calendar event {event_guid}.");
                     }
                 }
             }
@@ -790,6 +989,21 @@ async fn main() -> Result<()> {
                         dest.display()
                     );
                 }
+                DriveCmd::Upload {
+                    local_path,
+                    remote_folder,
+                } => {
+                    let res = svc.upload(&local_path, &remote_folder).await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!(
+                            "Uploaded {} -> {}",
+                            local_path.display(),
+                            remote_folder
+                        );
+                    }
+                }
                 DriveCmd::Mkdir { parent_path, name } => {
                     let res = svc.mkdir(&parent_path, &name).await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
@@ -816,8 +1030,11 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
-                PhotosCmd::List { limit } => {
-                    let photos = svc.list(limit).await?;
+                PhotosCmd::List { album, limit } => {
+                    let photos = match album {
+                        Some(ref alb) => svc.list_in_album(alb, limit).await?,
+                        None => svc.list(limit).await?,
+                    };
                     if cli.json {
                         println!("{}", serde_json::to_string_pretty(&photos)?);
                     } else if photos.is_empty() {
@@ -849,6 +1066,22 @@ async fn main() -> Result<()> {
                         dest.display()
                     );
                 }
+                PhotosCmd::Upload { local_path } => {
+                    let res = svc.upload(&local_path).await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!("Uploaded {} to iCloud Photos.", local_path.display());
+                    }
+                }
+                PhotosCmd::Delete { record_id } => {
+                    let res = svc.delete(&record_id).await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!("Moved photo {record_id} to Recently Deleted.");
+                    }
+                }
             }
         }
         Commands::Reminders { action } => {
@@ -879,8 +1112,49 @@ async fn main() -> Result<()> {
                     } else {
                         for r in &items {
                             let mark = if r.completed { "[x]" } else { "[ ]" };
-                            println!("- {mark} {}", r.title);
+                            println!("- {mark} {} ({})", r.title, r.id);
                         }
+                    }
+                }
+                RemindersCmd::Add {
+                    title,
+                    notes,
+                    list,
+                    due,
+                    priority,
+                } => {
+                    let res = svc
+                        .add(
+                            &title,
+                            notes.as_deref(),
+                            list.as_deref(),
+                            due.as_deref(),
+                            priority,
+                        )
+                        .await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!("Added reminder '{title}'.");
+                    }
+                }
+                RemindersCmd::Complete { reminder_id, undo } => {
+                    let res = svc.set_completed(&reminder_id, !undo).await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!(
+                            "Marked reminder {reminder_id} as {}.",
+                            if undo { "incomplete" } else { "completed" }
+                        );
+                    }
+                }
+                RemindersCmd::Delete { reminder_id } => {
+                    let res = svc.delete(&reminder_id).await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!("Deleted reminder {reminder_id}.");
                     }
                 }
             }
@@ -922,6 +1196,57 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
+                NotesCmd::Read { id_or_title } => {
+                    let note = svc.read(&id_or_title).await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&note)?);
+                    } else {
+                        println!("# {}\n\n{}", note.title, note.body);
+                    }
+                }
+                NotesCmd::Create {
+                    title,
+                    body,
+                    folder,
+                    attach,
+                } => {
+                    let res = svc
+                        .create(&title, &body, folder.as_deref(), &attach)
+                        .await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else if attach.is_empty() {
+                        println!("Created note '{title}'.");
+                    } else {
+                        println!(
+                            "Created note '{title}' with {} attachment(s).",
+                            attach.len()
+                        );
+                    }
+                }
+                NotesCmd::Attach { note_id, file } => {
+                    let res = svc.attach(&note_id, &file).await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!("Attached {} to note {note_id}.", file.display());
+                    }
+                }
+                NotesCmd::Delete { note_id, permanent } => {
+                    let res = svc.delete(&note_id, permanent).await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!(
+                            "{} note {note_id}.",
+                            if permanent {
+                                "Permanently deleted"
+                            } else {
+                                "Moved to Recently Deleted:"
+                            }
+                        );
+                    }
+                }
             }
         }
         Commands::Mail { action } => {
@@ -949,8 +1274,81 @@ async fn main() -> Result<()> {
                     } else {
                         for m in &msgs {
                             let unread = if m.unread { "*" } else { " " };
-                            println!("- [{unread}] {} — {}", m.from, m.subject);
+                            println!("- [{unread}] [uid={}] {} — {}", m.uid, m.from, m.subject);
                         }
+                    }
+                }
+                MailCmd::Read { folder, uid } => {
+                    let msg = svc.read(&folder, uid).await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&msg)?);
+                    } else {
+                        if let Some(ref f) = msg.from {
+                            println!("From:    {f}");
+                        }
+                        if let Some(ref s) = msg.subject {
+                            println!("Subject: {s}");
+                        }
+                        if let Some(ref d) = msg.date {
+                            println!("Date:    {d}");
+                        }
+                        println!("\n{}", msg.body_text);
+                    }
+                }
+                MailCmd::Send {
+                    to,
+                    cc,
+                    subject,
+                    body,
+                    from,
+                    attach,
+                } => {
+                    let res = svc
+                        .send(from.as_deref(), &to, &cc, &subject, &body, &attach)
+                        .await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else if attach.is_empty() {
+                        println!("Email sent to {} (subject: {subject}).", to.join(", "));
+                    } else {
+                        println!(
+                            "Email sent to {} (subject: {subject}, {} attachment(s)).",
+                            to.join(", "),
+                            attach.len()
+                        );
+                    }
+                }
+                MailCmd::Flag {
+                    message_id,
+                    flag,
+                    clear,
+                } => {
+                    let res = svc.set_flag(&message_id, &flag, !clear).await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!(
+                            "{} flag '{flag}' on message {message_id}.",
+                            if clear { "Cleared" } else { "Set" }
+                        );
+                    }
+                }
+                MailCmd::Delete {
+                    message_id,
+                    permanent,
+                } => {
+                    let res = svc.delete_message(&message_id, permanent).await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!(
+                            "{} message {message_id}.",
+                            if permanent {
+                                "Permanently deleted"
+                            } else {
+                                "Moved to Trash:"
+                            }
+                        );
                     }
                 }
             }

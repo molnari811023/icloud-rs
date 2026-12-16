@@ -36,14 +36,26 @@ pub struct PhotoAsset {
 pub struct PhotosService<'a> {
     http: &'a IcloudHttp,
     ck: CloudKitClient<'a>,
+    photosupload_root: Option<String>,
+    params: Vec<(String, String)>,
 }
 
 impl<'a> PhotosService<'a> {
-    pub fn new(http: &'a IcloudHttp, ckdatabase_root: &str, mut params: Vec<(String, String)>) -> Self {
+    pub fn new(
+        http: &'a IcloudHttp,
+        ckdatabase_root: &str,
+        photosupload_root: Option<String>,
+        mut params: Vec<(String, String)>,
+    ) -> Self {
         params.push(("remapEnums".into(), "true".into()));
         params.push(("getCurrentSyncToken".into(), "true".into()));
-        let ck = CloudKitClient::new(http, ckdatabase_root, params);
-        Self { http, ck }
+        let ck = CloudKitClient::new(http, ckdatabase_root, params.clone());
+        Self {
+            http,
+            ck,
+            photosupload_root: photosupload_root.map(|s| s.trim_end_matches('/').to_string()),
+            params,
+        }
     }
 
     pub async fn albums(&self) -> Result<Vec<PhotoAlbum>> {
@@ -115,6 +127,199 @@ impl<'a> PhotosService<'a> {
         }
         std::fs::write(dest, &bytes)?;
         Ok(bytes.len() as u64)
+    }
+
+    /// List photos belonging to a specific user album (by album ID or title).
+    pub async fn list_in_album(&self, album_id_or_title: &str, limit: usize) -> Result<Vec<PhotoAsset>> {
+        let albums = self.albums().await?;
+        let album_id = albums
+            .iter()
+            .find(|a| a.id == album_id_or_title || a.title.eq_ignore_ascii_case(album_id_or_title))
+            .map(|a| a.id.clone())
+            .unwrap_or_else(|| album_id_or_title.to_string());
+
+        let results_limit = (limit.max(1) * 2).min(200);
+        let body = json!({
+            "query": {
+                "recordType": "CPLContainerRelationLiveByAssetDate",
+                "filterBy": [{
+                    "fieldName": "parentId",
+                    "fieldValue": { "value": album_id, "type": "STRING" },
+                    "comparator": "EQUALS"
+                }, {
+                    "fieldName": "startRank",
+                    "fieldValue": { "value": 0, "type": "INT64" },
+                    "comparator": "EQUALS"
+                }, {
+                    "fieldName": "direction",
+                    "fieldValue": { "value": "DESCENDING", "type": "STRING" },
+                    "comparator": "EQUALS"
+                }],
+            },
+            "zoneID": { "zoneName": "PrimarySync" },
+            "resultsLimit": results_limit,
+            "desiredKeys": [
+                "filenameEnc",
+                "resOriginalRes",
+                "resOriginalFileType",
+                "assetDate",
+                "isFavorite",
+                "masterRef",
+                "isDeleted"
+            ],
+        });
+        let val = self
+            .ck
+            .post(&format!("{PHOTOS_CONTAINER_PATH}/records/query"), &body)
+            .await?;
+        let mut assets = parse_photo_assets(&val);
+        assets.truncate(limit);
+        Ok(assets)
+    }
+
+    /// Soft-delete a photo asset (moves to Recently Deleted) via CloudKit `records/modify`.
+    pub async fn delete(&self, record_id: &str) -> Result<Value> {
+        // Fetch recordChangeTag first via records/lookup
+        let lookup_body = json!({
+            "records": [{ "recordName": record_id }],
+            "zoneID": { "zoneName": "PrimarySync" },
+            "desiredKeys": ["recordChangeTag", "isDeleted"],
+        });
+        let lookup = self
+            .ck
+            .post(&format!("{PHOTOS_CONTAINER_PATH}/records/lookup"), &lookup_body)
+            .await?;
+        let change_tag = lookup
+            .get("records")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|r| r.get("recordChangeTag"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| IcloudError::Other(format!("photo '{record_id}' not found or missing recordChangeTag")))?;
+
+        let modify_body = json!({
+            "atomic": true,
+            "zoneID": { "zoneName": "PrimarySync" },
+            "operations": [{
+                "operationType": "update",
+                "record": {
+                    "recordName": record_id,
+                    "recordType": "CPLAsset",
+                    "recordChangeTag": change_tag,
+                    "fields": {
+                        "isDeleted": { "value": 1 }
+                    }
+                }
+            }]
+        });
+        self.ck
+            .post(&format!("{PHOTOS_CONTAINER_PATH}/records/modify"), &modify_body)
+            .await
+    }
+
+    /// Upload a local photo/video to iCloud Photos via `photosupload` (`createUploadUrl` -> raw POST -> `putAsset`).
+    pub async fn upload(&self, local_path: &Path) -> Result<Value> {
+        let upload_root = self.photosupload_root.as_deref().ok_or_else(|| {
+            IcloudError::ServiceNotAvailable("photosupload".into())
+        })?;
+        let bytes = std::fs::read(local_path)?;
+        let file_name = local_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| IcloudError::Other("invalid photo filename".into()))?;
+        let mtime_ms = std::fs::metadata(local_path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64
+            });
+
+        let client_uuid = uuid::Uuid::new_v4().to_string().to_uppercase();
+        let q: Vec<(&str, &str)> = self
+            .params
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+
+        // Step 1: createUploadUrl
+        let create_url = format!("{upload_root}/photosupload/createUploadUrl");
+        let create_payload = json!({
+            "zoneName": "PrimarySync",
+            "assets": { &client_uuid: bytes.len() }
+        });
+        let resp1 = self
+            .http
+            .send(Method::POST, &create_url, &q, None, Some(&create_payload), None)
+            .await?;
+        let st1 = resp1.status().as_u16();
+        let txt1 = resp1.text().await?;
+        if st1 >= 400 {
+            return Err(IcloudError::Api {
+                status: st1,
+                message: txt1,
+            });
+        }
+        let val1: Value = serde_json::from_str(&txt1)?;
+        let target_url = val1
+            .get("uploadUrls")
+            .and_then(|m| m.get(&client_uuid))
+            .and_then(Value::as_str)
+            .ok_or_else(|| IcloudError::Other(format!("createUploadUrl missing URL: {txt1}")))?;
+        if !target_url.starts_with("https://") {
+            return Err(IcloudError::Other("refusing non-HTTPS photos upload URL".into()));
+        }
+
+        // Step 2: send raw bytes
+        let resp2 = self
+            .http
+            .post_bytes(target_url, &[], Some("application/octet-stream"), bytes)
+            .await?;
+        let st2 = resp2.status().as_u16();
+        let txt2 = resp2.text().await?;
+        if st2 >= 400 {
+            return Err(IcloudError::Api {
+                status: st2,
+                message: txt2,
+            });
+        }
+        let val2: Value = serde_json::from_str(&txt2)?;
+        let single_file = val2
+            .get("singleFile")
+            .cloned()
+            .ok_or_else(|| IcloudError::Other(format!("upload response missing singleFile: {txt2}")))?;
+
+        // Step 3: putAsset
+        let put_url = format!("{upload_root}/photosupload/putAsset");
+        let import_group = uuid::Uuid::new_v4().to_string().to_uppercase();
+        let put_payload = json!({
+            "zoneName": "PrimarySync",
+            "localTimeZoneId": "UTC",
+            "importGroup": import_group,
+            "files": [{
+                "fileName": file_name,
+                "lastModDate": mtime_ms,
+                "timeZoneOffset": 0,
+                "singleFileUploadRequest": single_file,
+            }]
+        });
+        let resp3 = self
+            .http
+            .send(Method::POST, &put_url, &q, None, Some(&put_payload), None)
+            .await?;
+        let st3 = resp3.status().as_u16();
+        let txt3 = resp3.text().await?;
+        if st3 >= 400 {
+            return Err(IcloudError::Api {
+                status: st3,
+                message: txt3,
+            });
+        }
+        Ok(serde_json::from_str(&txt3)?)
     }
 }
 

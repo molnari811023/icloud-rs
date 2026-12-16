@@ -10,13 +10,25 @@ Modular, pure-Rust client library and CLI for Apple iCloud webservices.
 
 ## Supported Services (13 modules)
 
-`auth`, `doctor`, `account`, `devices` (Find My), `contacts`, `calendar`, `hidemyemail`, `drive`, `photos`, `reminders`, `notes`, `mail`, `invites`.
+- `auth`: SRP-6a login, HSA2 trusted-device push & SMS 2FA, `status`, `logout`, OS keyring
+- `doctor`: local session check + Apple advertised webservices
+- `account`: storage usage, paired devices, Family Sharing
+- `devices` (Find My): live location (`--locate` with auto-poll), battery, play sound
+- `contacts`: list contacts, MeCard
+- `calendar`: calendars, events, `add`, `delete`
+- `hidemyemail`: list, generate, reserve, deactivate, reactivate, delete
+- `drive`: `ls`, `download`, `upload`, `mkdir`, `delete`
+- `photos`: `albums`, `list --album`, `download`, `upload`, `delete`
+- `reminders`: `lists`, `list`, `add`, `complete`, `delete` (native topotext CRDT)
+- `notes`: `folders`, `list`, `read`, `create --attach <IMG|AUDIO>`, `attach`, `delete` (native `NoteStoreProto` + CloudKit `Media`/`Attachment`)
+- `mail`: `folders`, `messages`, `read` (RFC 2047 + QP + UTF-8/ISO-8859-2), `send --attach`, `flag`, `delete`
+- `invites`: Apple Invites events
 
 ## Quick Start
 
 ```bash
 # Sign in (SRP-6a + native 2FA push popup on iPhone/iPad/Mac)
-icloud-rs -u you@icloud.com auth login
+icloud-rs -u you@icloud.com auth login --save-password
 
 # Check session and Apple's advertised webservices
 icloud-rs -u you@icloud.com doctor
@@ -24,13 +36,14 @@ icloud-rs -u you@icloud.com doctor
 # Examples with --json
 icloud-rs -u you@icloud.com --json devices list --locate
 icloud-rs -u you@icloud.com --json account storage
-icloud-rs -u you@icloud.com drive ls /
-icloud-rs -u you@icloud.com mail folders
-icloud-rs -u you@icloud.com mail messages --folder 31
+icloud-rs -u you@icloud.com drive upload ./Report.pdf /Documents
+icloud-rs -u you@icloud.com notes create --title "Idea" --body "Hello" --attach ./photo.png --attach ./voice.m4a
+icloud-rs -u you@icloud.com mail send --to friend@example.com --subject "Hi" --body "Hello" --attach ./file.txt
 
 # Detailed help for any command
 icloud-rs --help
-icloud-rs drive --help
+icloud-rs notes --help
+icloud-rs mail send --help
 ```
 
 ## Debugging
@@ -41,7 +54,7 @@ Debug logging is **disabled by default**. Pass `-v` / `--verbose` (or set `ICLOU
 
 ```bash
 makepkg -Cf --clean
-sudo pacman -U icloud-rs-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U icloud-rs-0.1.1-1-x86_64.pkg.tar.zst
 ```
 
 ## License

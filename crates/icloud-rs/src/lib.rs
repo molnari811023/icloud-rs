@@ -250,7 +250,8 @@ impl IcloudClient {
 
     pub fn photos(&self) -> Result<PhotosService<'_>> {
         let ck = self.webservice_url("ckdatabasews")?;
-        Ok(PhotosService::new(&self.http, &ck, self.base_params()))
+        let upload = self.webservice_url("photosupload").ok();
+        Ok(PhotosService::new(&self.http, &ck, upload, self.base_params()))
     }
 
     pub fn reminders(&self) -> Result<RemindersService<'_>> {
@@ -265,7 +266,12 @@ impl IcloudClient {
 
     pub fn mail(&self) -> Result<MailService<'_>> {
         let url = self.webservice_url("mccgateway")?;
-        Ok(MailService::new(&self.http, &url, self.base_params()))
+        Ok(MailService::new(
+            &self.http,
+            &self.apple_id,
+            &url,
+            self.base_params(),
+        ))
     }
 
     pub fn invites(&self) -> Result<InvitesService<'_>> {

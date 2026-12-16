@@ -248,6 +248,206 @@ impl<'a> DriveService<'a> {
         }
         Ok(serde_json::from_str(&text)?)
     }
+
+    /// Upload a local file to a remote iCloud Drive folder path (e.g. `/` or `/Documents`).
+    pub async fn upload(&self, local_path: &Path, remote_folder: &str) -> Result<Value> {
+        let bytes = std::fs::read(local_path)?;
+        let file_name = local_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| IcloudError::Other("invalid local filename".into()))?;
+        let folder = self.resolve_path(remote_folder).await?;
+        let folder_doc_id = folder
+            .docwsid
+            .clone()
+            .or_else(|| {
+                folder
+                    .drivewsid
+                    .rsplit("::")
+                    .next()
+                    .map(ToOwned::to_owned)
+            })
+            .ok_or_else(|| IcloudError::Other("unable to resolve destination folder id".into()))?;
+
+        let token = extract_validate_token(self.http)?;
+        let mut upload_params = self.params.clone();
+        upload_params.push(("token".into(), token));
+        let q: Vec<(&str, &str)> = upload_params
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+
+        // Step 1: request upload URL + document_id
+        let init_url = format!("{}/ws/{}/upload/web", self.docws_root, folder.zone);
+        let init_payload = json!({
+            "filename": file_name,
+            "type": "FILE",
+            "content_type": guess_mime_type(file_name),
+            "size": bytes.len(),
+        });
+        let resp = self
+            .http
+            .post_bytes(
+                &init_url,
+                &q,
+                Some("text/plain"),
+                init_payload.to_string().into_bytes(),
+            )
+            .await?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await?;
+        if status >= 400 {
+            return Err(IcloudError::Api {
+                status,
+                message: text,
+            });
+        }
+        let init_arr: Value = serde_json::from_str(&text)?;
+        let first = init_arr
+            .as_array()
+            .and_then(|a| a.first())
+            .ok_or_else(|| IcloudError::Other("empty upload/web response".into()))?;
+        let document_id = first
+            .get("document_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| IcloudError::Other("missing document_id in upload/web".into()))?
+            .to_string();
+        let content_url = first
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| IcloudError::Other("missing url in upload/web".into()))?
+            .to_string();
+
+        // Step 2: POST multipart/form-data to content_url
+        let boundary = format!("----icloudrs{}", uuid::Uuid::new_v4().simple());
+        let mut mp = Vec::with_capacity(bytes.len() + 256);
+        mp.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        mp.extend_from_slice(
+            format!(
+                "Content-Disposition: form-data; name=\"{file_name}\"; filename=\"{file_name}\"\r\n\
+                 Content-Type: {}\r\n\r\n",
+                guess_mime_type(file_name)
+            )
+            .as_bytes(),
+        );
+        mp.extend_from_slice(&bytes);
+        mp.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let ct = format!("multipart/form-data; boundary={boundary}");
+        let up_resp = self
+            .http
+            .post_bytes(&content_url, &[], Some(&ct), mp)
+            .await?;
+        let up_status = up_resp.status().as_u16();
+        let up_text = up_resp.text().await?;
+        if up_status >= 400 {
+            return Err(IcloudError::Api {
+                status: up_status,
+                message: up_text,
+            });
+        }
+        let up_val: Value = serde_json::from_str(&up_text)?;
+        let single_file = up_val
+            .get("singleFile")
+            .ok_or_else(|| IcloudError::Other("missing singleFile in upload response".into()))?;
+
+        // Step 3: register document in folder via /update/documents
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let mut data_obj = json!({
+            "signature": single_file.get("fileChecksum").cloned().unwrap_or(Value::Null),
+            "wrapping_key": single_file.get("wrappingKey").cloned().unwrap_or(Value::Null),
+            "reference_signature": single_file.get("referenceChecksum").cloned().unwrap_or(Value::Null),
+            "size": single_file.get("size").cloned().unwrap_or(json!(bytes.len())),
+        });
+        if let Some(receipt) = single_file.get("receipt").filter(|v| !v.is_null()) {
+            data_obj["receipt"] = receipt.clone();
+        }
+        let commit_payload = json!({
+            "data": data_obj,
+            "command": "add_file",
+            "create_short_guid": true,
+            "document_id": document_id,
+            "path": {
+                "starting_document_id": folder_doc_id,
+                "path": file_name,
+            },
+            "allow_conflict": true,
+            "file_flags": {
+                "is_writable": true,
+                "is_executable": false,
+                "is_hidden": false,
+            },
+            "mtime": now_ms,
+            "btime": now_ms,
+        });
+        let commit_url = format!("{}/ws/{}/update/documents", self.docws_root, folder.zone);
+        let c_resp = self
+            .http
+            .post_bytes(
+                &commit_url,
+                &q,
+                Some("text/plain"),
+                commit_payload.to_string().into_bytes(),
+            )
+            .await?;
+        let c_status = c_resp.status().as_u16();
+        let c_text = c_resp.text().await?;
+        if c_status >= 400 {
+            return Err(IcloudError::Api {
+                status: c_status,
+                message: c_text,
+            });
+        }
+        Ok(serde_json::from_str(&c_text)?)
+    }
+}
+
+fn extract_validate_token(http: &IcloudHttp) -> Result<String> {
+    let raw = http
+        .cookie_value("X-APPLE-WEBAUTH-VALIDATE")
+        .ok_or_else(|| IcloudError::AuthRequired("missing X-APPLE-WEBAUTH-VALIDATE cookie".into()))?;
+    for part in raw.split(':') {
+        let trimmed = part.trim();
+        if let Some(tok) = trimmed.strip_prefix("t=")
+            && !tok.is_empty()
+        {
+            return Ok(tok.to_string());
+        }
+    }
+    if let Some(idx) = raw.find("t=") {
+        let rest = &raw[idx + 2..];
+        let tok = rest.split(':').next().unwrap_or("").trim();
+        if !tok.is_empty() {
+            return Ok(tok.to_string());
+        }
+    }
+    Err(IcloudError::Other(
+        "could not extract 't=' token from X-APPLE-WEBAUTH-VALIDATE cookie".into(),
+    ))
+}
+
+fn guess_mime_type(name: &str) -> &'static str {
+    match Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("pdf") => "application/pdf",
+        Some("txt" | "md" | "log") => "text/plain",
+        Some("json") => "application/json",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("heic") => "image/heic",
+        Some("mp3") => "audio/mpeg",
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("epub") => "application/epub+zip",
+        Some("zip") => "application/zip",
+        _ => "application/octet-stream",
+    }
 }
 
 pub fn parse_drive_items(node: &Value) -> Vec<DriveItem> {
