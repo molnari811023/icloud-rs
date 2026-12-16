@@ -1,0 +1,48 @@
+[package]
+name = "icloud-rs"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Modular native Rust client and CLI for Apple iCloud webservices"
+authors = ["István Molnár <molnaristvan81@proton.me>"]
+
+[lib]
+name = "icloud_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "icloud-rs"
+path = "src/main.rs"
+
+[dependencies]
+aes-gcm = "0.10"
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+cookie_store = "0.21"
+dirs = "7"
+flate2 = "1"
+futures-util = "0.3"
+hex = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+http = "1"
+keyring = "3"
+num-bigint = "0.4"
+p256 = { version = "0.13", features = ["ecdsa", "arithmetic"] }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "cookies", "gzip"] }
+reqwest_cookie_store = "0.8"
+rpassword = "7"
+scrypt = { version = "0.11", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "time"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+url = "2"
+uuid = { version = "1", features = ["v1", "v4"] }
