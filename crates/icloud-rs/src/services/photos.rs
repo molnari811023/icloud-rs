@@ -5,13 +5,14 @@ use std::path::Path;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use reqwest::Method;
+use reqwest::{Body, Method};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::cloudkit::CloudKitClient;
+use crate::debug_log::sanitize_error_body;
 use crate::error::{IcloudError, Result};
-use crate::http::IcloudHttp;
+use crate::http::{IcloudHttp, stream_to_file};
 
 const PHOTOS_CONTAINER_PATH: &str = "database/1/com.apple.photos.cloud/production/private";
 
@@ -108,10 +109,7 @@ impl<'a> PhotosService<'a> {
     }
 
     pub async fn download(&self, download_url: &str, dest: &Path) -> Result<u64> {
-        let resp = self
-            .http
-            .send(Method::GET, download_url, &[], None, None, None)
-            .await?;
+        let resp = self.http.get_transfer(download_url).await?;
         let status = resp.status().as_u16();
         if status >= 400 {
             return Err(IcloudError::Api {
@@ -119,14 +117,7 @@ impl<'a> PhotosService<'a> {
                 message: format!("photo download failed (HTTP {status})"),
             });
         }
-        let bytes = resp.bytes().await?;
-        if let Some(parent) = dest.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(dest, &bytes)?;
-        Ok(bytes.len() as u64)
+        stream_to_file(resp, dest).await
     }
 
     /// List photos belonging to a specific user album (by album ID or title).
@@ -222,14 +213,15 @@ impl<'a> PhotosService<'a> {
         let upload_root = self.photosupload_root.as_deref().ok_or_else(|| {
             IcloudError::ServiceNotAvailable("photosupload".into())
         })?;
-        let bytes = std::fs::read(local_path)?;
+        let meta = tokio::fs::metadata(local_path).await?;
+        let file_size = meta.len();
         let file_name = local_path
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| IcloudError::Other("invalid photo filename".into()))?;
-        let mtime_ms = std::fs::metadata(local_path)
+        let mtime_ms = meta
+            .modified()
             .ok()
-            .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as i64)
             .unwrap_or_else(|| {
@@ -250,7 +242,7 @@ impl<'a> PhotosService<'a> {
         let create_url = format!("{upload_root}/photosupload/createUploadUrl");
         let create_payload = json!({
             "zoneName": "PrimarySync",
-            "assets": { &client_uuid: bytes.len() }
+            "assets": { &client_uuid: file_size }
         });
         let resp1 = self
             .http
@@ -261,7 +253,7 @@ impl<'a> PhotosService<'a> {
         if st1 >= 400 {
             return Err(IcloudError::Api {
                 status: st1,
-                message: txt1,
+                message: sanitize_error_body(&txt1),
             });
         }
         let val1: Value = serde_json::from_str(&txt1)?;
@@ -274,17 +266,24 @@ impl<'a> PhotosService<'a> {
             return Err(IcloudError::Other("refusing non-HTTPS photos upload URL".into()));
         }
 
-        // Step 2: send raw bytes
+        // Step 2: stream raw file bytes without buffering in RAM
+        let file = tokio::fs::File::open(local_path).await?;
         let resp2 = self
             .http
-            .post_bytes(target_url, &[], Some("application/octet-stream"), bytes)
+            .post_body(
+                target_url,
+                &[],
+                Some("application/octet-stream"),
+                Body::from(file),
+                Some(file_size),
+            )
             .await?;
         let st2 = resp2.status().as_u16();
         let txt2 = resp2.text().await?;
         if st2 >= 400 {
             return Err(IcloudError::Api {
                 status: st2,
-                message: txt2,
+                message: sanitize_error_body(&txt2),
             });
         }
         let val2: Value = serde_json::from_str(&txt2)?;
@@ -316,7 +315,7 @@ impl<'a> PhotosService<'a> {
         if st3 >= 400 {
             return Err(IcloudError::Api {
                 status: st3,
-                message: txt3,
+                message: sanitize_error_body(&txt3),
             });
         }
         Ok(serde_json::from_str(&txt3)?)

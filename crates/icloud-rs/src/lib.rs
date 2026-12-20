@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use crate::auth::{AuthStatus, LoginOutcome, TrustedPhone};
+use crate::auth::{AuthStatus, LoginOutcome, LogoutOutcome, TrustedPhone};
 use crate::cloudkit::CloudKitClient;
 use crate::error::{IcloudError, Result};
 use crate::http::{CLIENT_BUILD_NUMBER, CLIENT_MASTERING_NUMBER, IcloudHttp};
@@ -163,11 +163,11 @@ impl IcloudClient {
         Ok(())
     }
 
-    pub async fn logout(&mut self, keep_trusted: bool, all_sessions: bool) -> Result<bool> {
+    pub async fn logout(&mut self, keep_trusted: bool, all_sessions: bool) -> Result<LogoutOutcome> {
         let dsid = self.dsid().map(ToOwned::to_owned);
-        let confirmed = auth::logout(&self.http, dsid.as_deref(), keep_trusted, all_sessions).await?;
+        let outcome = auth::logout(&self.http, dsid.as_deref(), keep_trusted, all_sessions).await?;
         self.account_data = None;
-        Ok(confirmed)
+        Ok(outcome)
     }
 
     pub fn dsid(&self) -> Option<&str> {

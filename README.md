@@ -3,9 +3,10 @@
 Modular, pure-Rust client library and CLI for Apple iCloud webservices.
 
 - **Zero Python dependencies** — single native binary (`icloud-rs`) + reusable Rust library crate (`icloud_rs`).
-- **Full Apple authentication:** SRP-6a (RFC 5054 2048-bit, `s2k`/`s2k_fo`), HSA2 trusted-device WebSocket push 2FA (SPAKE2+ on P-256 + AES-256-GCM), SMS 2FA fallback, `2sv/trust`, OS keyring integration.
-- **Persistent sessions without `/tmp`:** stored in `~/.local/share/icloud-rs/sessions` (`0600`) or any custom path via `--session-dir` / `ICLOUD_SESSION_DIR`.
-- **Machine-readable `--json` output** on every command (ready for `LiTunes`, `conky-nextgen`, and shell scripts).
+- **Full Apple authentication:** SRP-6a (RFC 5054 2048-bit, `s2k`/`s2k_fo`), HSA2 trusted-device WebSocket push 2FA (SPAKE2+ on P-256 + AES-256-GCM), multi-number SMS 2FA fallback (`sms` / `sms <N>`), `2sv/trust`, and native OS keyring integration (Linux Secret Service, macOS Keychain, Windows Credential Manager — passwords are saved only after authentication succeeds and cleared on `auth logout` unless `--keep-password` is passed).
+- **Persistent sessions without `/tmp`:** collision-free SHA-256 filenames stored atomically (`0600`) in `~/.local/share/icloud-rs/sessions` (or any custom path via `--session-dir` / `ICLOUD_SESSION_DIR`).
+- **Consistent machine-readable `--json` output** on every command (interactive prompts go to `stderr` so `stdout` stays pure JSON — ready for `LiTunes`, `conky-nextgen`, and shell scripts).
+- **Streaming transfers & safe two-way sync:** Drive and Photos downloads/uploads stream directly from/to disk without buffering entire files in RAM; `drive sync` validates relative paths, fails fast on API errors, and preserves conflict copies transactionally.
 - **Modular architecture:** each Apple service lives in its own isolated `src/services/<service>.rs` module.
 
 ## Supported Services (13 modules)
@@ -73,7 +74,7 @@ sudo pacman -Sy icloud-rs
 
 ```bash
 makepkg -Cf --clean
-sudo pacman -U icloud-rs-0.1.2-1-x86_64.pkg.tar.zst
+sudo pacman -U icloud-rs-0.1.3-1-x86_64.pkg.tar.zst
 ```
 
 ## License

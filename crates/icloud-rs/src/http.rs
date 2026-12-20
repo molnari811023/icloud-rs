@@ -2,16 +2,24 @@
 
 use std::fs;
 use std::io::BufReader;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ORIGIN, REFERER, USER_AGENT};
-use reqwest::{Client, Method, Response};
+use reqwest::{Body, Client, Method, Response};
 use reqwest_cookie_store::{CookieStore, CookieStoreMutex};
 use serde_json::Value;
+use tokio::io::AsyncWriteExt;
 
 use crate::dlog;
 use crate::error::{IcloudError, Result};
 use crate::session::{CAPTURED_HEADERS, SessionData, SessionPaths, atomic_write_0600};
+
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+pub const TRANSFER_TIMEOUT: Duration = Duration::from_secs(1800);
 
 pub const SAFARI_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
     AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3.1 Safari/605.1.15";
@@ -74,6 +82,8 @@ impl IcloudHttp {
         );
 
         let client = Client::builder()
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .timeout(DEFAULT_REQUEST_TIMEOUT)
             .default_headers(default_headers)
             .cookie_provider(Arc::clone(&cookie_store))
             .build()?;
@@ -126,17 +136,55 @@ impl IcloudHttp {
         content_type: Option<&str>,
         body: Vec<u8>,
     ) -> Result<Response> {
-        dlog!("http", "--> POST {} ({} bytes)", url, body.len());
-        let mut req = self.client.post(url);
+        let len = body.len();
+        self.post_body(url, query, content_type, Body::from(body), Some(len as u64))
+            .await
+    }
+
+    /// Execute a streaming POST with a `reqwest::Body` and extended transfer timeout.
+    pub async fn post_body(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+        content_type: Option<&str>,
+        body: Body,
+        content_length: Option<u64>,
+    ) -> Result<Response> {
+        dlog!(
+            "http",
+            "--> POST {} ({} bytes)",
+            url,
+            content_length.map(|n| n.to_string()).unwrap_or_else(|| "stream".into())
+        );
+        let mut req = self.client.post(url).timeout(TRANSFER_TIMEOUT);
         if !query.is_empty() {
             req = req.query(query);
         }
         if let Some(ct) = content_type {
             req = req.header("Content-Type", ct);
         }
+        if let Some(len) = content_length {
+            req = req.header("Content-Length", len);
+        }
         let resp = req.body(body).send().await?;
         let status = resp.status();
         dlog!("http", "<-- POST {} ({})", url, status.as_u16());
+        self.capture_response_headers(resp.headers());
+        self.persist()?;
+        Ok(resp)
+    }
+
+    /// Execute a GET request with extended transfer timeout (for large file downloads).
+    pub async fn get_transfer(&self, url: &str) -> Result<Response> {
+        dlog!("http", "--> GET (transfer) {}", url);
+        let resp = self
+            .client
+            .get(url)
+            .timeout(TRANSFER_TIMEOUT)
+            .send()
+            .await?;
+        let status = resp.status();
+        dlog!("http", "<-- GET (transfer) {} ({})", url, status.as_u16());
         self.capture_response_headers(resp.headers());
         self.persist()?;
         Ok(resp)
@@ -272,4 +320,52 @@ fn insert_header(map: &mut HeaderMap, key: &str, value: &str) -> Result<()> {
         .map_err(|e| IcloudError::Other(format!("invalid header value for '{key}': {e}")))?;
     map.insert(name, val);
     Ok(())
+}
+
+/// Stream an HTTP response body to a temporary file in `dest`'s parent directory,
+/// fsync it, and atomically rename it into place.
+pub async fn stream_to_file(resp: Response, dest: &Path) -> Result<u64> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download");
+    let nonce = uuid::Uuid::new_v4().simple();
+    let tmp = parent.join(format!(".{file_name}.{}.{nonce}.part", std::process::id()));
+
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .await?;
+
+    let mut total: u64 = 0;
+    let mut stream = resp.bytes_stream();
+    let write_res: Result<()> = async {
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk?;
+            file.write_all(&bytes).await?;
+            total += bytes.len() as u64;
+        }
+        file.flush().await?;
+        file.sync_all().await?;
+        Ok(())
+    }
+    .await;
+
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(IcloudError::Io(e));
+    }
+    Ok(total)
 }

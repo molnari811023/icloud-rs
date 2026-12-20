@@ -2,12 +2,14 @@
 
 use std::path::Path;
 
-use reqwest::Method;
+use reqwest::{Body, Method};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
 
+use crate::debug_log::sanitize_error_body;
 use crate::error::{IcloudError, Result};
-use crate::http::IcloudHttp;
+use crate::http::{IcloudHttp, stream_to_file};
 
 pub const DRIVE_ROOT_ID: &str = "FOLDER::com.apple.CloudDocs::root";
 pub const CLOUD_DOCS_ZONE: &str = "com.apple.CloudDocs";
@@ -76,7 +78,7 @@ impl<'a> DriveService<'a> {
         if status >= 400 {
             return Err(IcloudError::Api {
                 status,
-                message: text,
+                message: sanitize_error_body(&text),
             });
         }
         let arr: Value = serde_json::from_str(&text)?;
@@ -111,12 +113,16 @@ impl<'a> DriveService<'a> {
             let found = items
                 .into_iter()
                 .find(|it| it.name == segment)
-                .ok_or_else(|| IcloudError::Other(format!("Drive path not found: '{path}' (missing '{segment}')")))?;
+                .ok_or_else(|| {
+                    IcloudError::NotFound(format!(
+                        "Drive path not found: '{path}' (missing '{segment}')"
+                    ))
+                })?;
             current_id = found.drivewsid.clone();
             last_item = Some(found);
         }
 
-        last_item.ok_or_else(|| IcloudError::Other(format!("Drive path not found: '{path}'")))
+        last_item.ok_or_else(|| IcloudError::NotFound(format!("Drive path not found: '{path}'")))
     }
 
     pub async fn list(&self, path: &str) -> Result<Vec<DriveItem>> {
@@ -149,7 +155,7 @@ impl<'a> DriveService<'a> {
         if status >= 400 {
             return Err(IcloudError::Api {
                 status,
-                message: text,
+                message: sanitize_error_body(&text),
             });
         }
         let val: Value = serde_json::from_str(&text)?;
@@ -160,10 +166,7 @@ impl<'a> DriveService<'a> {
             .and_then(Value::as_str)
             .ok_or_else(|| IcloudError::Other("missing data_token/package_token URL".into()))?;
 
-        let file_resp = self
-            .http
-            .send(Method::GET, dl_url, &[], None, None, None)
-            .await?;
+        let file_resp = self.http.get_transfer(dl_url).await?;
         let dl_status = file_resp.status().as_u16();
         if dl_status >= 400 {
             return Err(IcloudError::Api {
@@ -171,14 +174,7 @@ impl<'a> DriveService<'a> {
                 message: format!("Drive file download failed (HTTP {dl_status})"),
             });
         }
-        let bytes = file_resp.bytes().await?;
-        if let Some(parent) = dest.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(dest, &bytes)?;
-        Ok(bytes.len() as u64)
+        stream_to_file(file_resp, dest).await
     }
 
     pub async fn mkdir(&self, parent_path: &str, name: &str) -> Result<Value> {
@@ -207,7 +203,7 @@ impl<'a> DriveService<'a> {
         if status >= 400 {
             return Err(IcloudError::Api {
                 status,
-                message: text,
+                message: sanitize_error_body(&text),
             });
         }
         Ok(serde_json::from_str(&text)?)
@@ -243,7 +239,7 @@ impl<'a> DriveService<'a> {
         if status >= 400 {
             return Err(IcloudError::Api {
                 status,
-                message: text,
+                message: sanitize_error_body(&text),
             });
         }
         Ok(serde_json::from_str(&text)?)
@@ -251,11 +247,12 @@ impl<'a> DriveService<'a> {
 
     /// Upload a local file to a remote iCloud Drive folder path (e.g. `/` or `/Documents`).
     pub async fn upload(&self, local_path: &Path, remote_folder: &str) -> Result<Value> {
-        let bytes = std::fs::read(local_path)?;
+        let file_size = tokio::fs::metadata(local_path).await?.len();
         let file_name = local_path
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| IcloudError::Other("invalid local filename".into()))?;
+        let safe_header_name = file_name.replace(['"', '\r', '\n'], "_");
         let folder = self.resolve_path(remote_folder).await?;
         let folder_doc_id = folder
             .docwsid
@@ -283,7 +280,7 @@ impl<'a> DriveService<'a> {
             "filename": file_name,
             "type": "FILE",
             "content_type": guess_mime_type(file_name),
-            "size": bytes.len(),
+            "size": file_size,
         });
         let resp = self
             .http
@@ -299,7 +296,7 @@ impl<'a> DriveService<'a> {
         if status >= 400 {
             return Err(IcloudError::Api {
                 status,
-                message: text,
+                message: sanitize_error_body(&text),
             });
         }
         let init_arr: Value = serde_json::from_str(&text)?;
@@ -318,32 +315,56 @@ impl<'a> DriveService<'a> {
             .ok_or_else(|| IcloudError::Other("missing url in upload/web".into()))?
             .to_string();
 
-        // Step 2: POST multipart/form-data to content_url
+        // Step 2: stream multipart/form-data to content_url without buffering entire file in RAM
         let boundary = format!("----icloudrs{}", uuid::Uuid::new_v4().simple());
-        let mut mp = Vec::with_capacity(bytes.len() + 256);
-        mp.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-        mp.extend_from_slice(
-            format!(
-                "Content-Disposition: form-data; name=\"{file_name}\"; filename=\"{file_name}\"\r\n\
-                 Content-Type: {}\r\n\r\n",
-                guess_mime_type(file_name)
-            )
-            .as_bytes(),
+        let header_bytes = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{safe_header_name}\"; filename=\"{safe_header_name}\"\r\nContent-Type: {}\r\n\r\n",
+            guess_mime_type(file_name)
+        )
+        .into_bytes();
+        let trailer_bytes = format!("\r\n--{boundary}--\r\n").into_bytes();
+        let total_len = header_bytes.len() as u64 + file_size + trailer_bytes.len() as u64;
+
+        let file = tokio::fs::File::open(local_path).await?;
+        let header_stream = futures_util::stream::once(async move {
+            Ok::<Vec<u8>, std::io::Error>(header_bytes)
+        });
+        let file_stream = futures_util::stream::unfold(file, |mut f| async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            match f.read(&mut buf).await {
+                Ok(0) => None,
+                Ok(n) => {
+                    buf.truncate(n);
+                    Some((Ok(buf), f))
+                }
+                Err(e) => Some((Err(e), f)),
+            }
+        });
+        let trailer_stream = futures_util::stream::once(async move {
+            Ok::<Vec<u8>, std::io::Error>(trailer_bytes)
+        });
+        let body_stream = futures_util::StreamExt::chain(
+            futures_util::StreamExt::chain(header_stream, file_stream),
+            trailer_stream,
         );
-        mp.extend_from_slice(&bytes);
-        mp.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
         let ct = format!("multipart/form-data; boundary={boundary}");
         let up_resp = self
             .http
-            .post_bytes(&content_url, &[], Some(&ct), mp)
+            .post_body(
+                &content_url,
+                &[],
+                Some(&ct),
+                Body::wrap_stream(body_stream),
+                Some(total_len),
+            )
             .await?;
         let up_status = up_resp.status().as_u16();
         let up_text = up_resp.text().await?;
         if up_status >= 400 {
             return Err(IcloudError::Api {
                 status: up_status,
-                message: up_text,
+                message: sanitize_error_body(&up_text),
             });
         }
         let up_val: Value = serde_json::from_str(&up_text)?;
@@ -360,7 +381,7 @@ impl<'a> DriveService<'a> {
             "signature": single_file.get("fileChecksum").cloned().unwrap_or(Value::Null),
             "wrapping_key": single_file.get("wrappingKey").cloned().unwrap_or(Value::Null),
             "reference_signature": single_file.get("referenceChecksum").cloned().unwrap_or(Value::Null),
-            "size": single_file.get("size").cloned().unwrap_or(json!(bytes.len())),
+            "size": single_file.get("size").cloned().unwrap_or(json!(file_size)),
         });
         if let Some(receipt) = single_file.get("receipt").filter(|v| !v.is_null()) {
             data_obj["receipt"] = receipt.clone();
@@ -398,7 +419,7 @@ impl<'a> DriveService<'a> {
         if c_status >= 400 {
             return Err(IcloudError::Api {
                 status: c_status,
-                message: c_text,
+                message: sanitize_error_body(&c_text),
             });
         }
         Ok(serde_json::from_str(&c_text)?)

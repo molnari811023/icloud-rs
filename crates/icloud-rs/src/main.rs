@@ -148,6 +148,9 @@ enum AuthCmd {
         /// Sign out from all web browser sessions
         #[arg(long)]
         all_sessions: bool,
+        /// Keep saved password in the OS keyring instead of deleting it
+        #[arg(long)]
+        keep_password: bool,
     },
 }
 
@@ -529,8 +532,8 @@ fn require_apple_id(cli: &Cli) -> Result<String> {
     {
         return Ok(id.trim().to_string());
     }
-    print!("Apple ID: ");
-    io::stdout().flush()?;
+    eprint!("Apple ID: ");
+    io::stderr().flush()?;
     let mut buf = String::new();
     io::stdin().read_line(&mut buf)?;
     let trimmed = buf.trim().to_string();
@@ -540,10 +543,16 @@ fn require_apple_id(cli: &Cli) -> Result<String> {
     Ok(trimmed)
 }
 
-fn prompt_2fa_code(label: &str, allow_sms: bool) -> Result<String> {
+enum TwoFactorChoice {
+    Code(String),
+    Sms(usize),
+}
+
+fn prompt_2fa_code(label: &str, max_sms_phones: usize) -> Result<TwoFactorChoice> {
+    let allow_sms = max_sms_phones > 0;
     loop {
-        print!("{label}");
-        io::stdout().flush()?;
+        eprint!("{label}");
+        io::stderr().flush()?;
         let mut buf = String::new();
         let n = io::stdin().read_line(&mut buf)?;
         if n == 0 {
@@ -553,15 +562,35 @@ fn prompt_2fa_code(label: &str, allow_sms: bool) -> Result<String> {
         if trimmed.is_empty() {
             continue;
         }
-        if allow_sms && trimmed.eq_ignore_ascii_case("sms") {
-            return Ok("sms".to_string());
+        if allow_sms {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower == "sms" {
+                return Ok(TwoFactorChoice::Sms(0));
+            }
+            if let Some(rest) = lower.strip_prefix("sms") {
+                let idx_str = rest.trim();
+                if let Ok(one_based) = idx_str.parse::<usize>()
+                    && one_based >= 1
+                    && one_based <= max_sms_phones
+                {
+                    return Ok(TwoFactorChoice::Sms(one_based - 1));
+                }
+                eprintln!(
+                    "Invalid phone index '{idx_str}'. Enter a number between 1 and {max_sms_phones} (e.g. 'sms 1')."
+                );
+                continue;
+            }
         }
         if trimmed.len() == 6 && trimmed.chars().all(|c| c.is_ascii_digit()) {
-            return Ok(trimmed.to_string());
+            return Ok(TwoFactorChoice::Code(trimmed.to_string()));
         }
-        println!(
+        eprintln!(
             "Please enter a 6-digit numeric code{}.",
-            if allow_sms { " (or 'sms')" } else { "" }
+            if allow_sms {
+                " (or 'sms' / 'sms <N>')"
+            } else {
+                ""
+            }
         );
     }
 }
@@ -577,8 +606,26 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() {
     let cli = Cli::parse();
+    let json_mode = cli.json;
+    if let Err(err) = run(cli).await {
+        if json_mode {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": false,
+                    "error": format!("{err:#}"),
+                })
+            );
+        } else {
+            eprintln!("Error: {err:#}");
+        }
+        std::process::exit(1);
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
     debug_log::init(cli.verbose);
 
     let apple_id = require_apple_id(&cli)?;
@@ -617,82 +664,162 @@ async fn main() -> Result<()> {
                 let cached_pw = session::get_keyring_password(client.apple_id())
                     .ok()
                     .flatten();
-                let password = match cached_pw {
-                    Some(pw) if !force => Some(pw),
+                let used_cached_pw = cached_pw.is_some() && !force;
+                let (password, entered_pw) = match cached_pw {
+                    Some(pw) if !force => (Some(pw), None),
                     _ => {
                         let pw = rpassword::prompt_password("Password: ")?;
-                        if save_password {
-                            session::set_keyring_password(client.apple_id(), &pw)?;
-                        }
-                        Some(pw)
+                        (Some(pw.clone()), Some(pw))
                     }
                 };
 
-                match client.authenticate(password.as_deref(), force).await? {
-                    LoginOutcome::Authenticated(_) => {
-                        println!(
-                            "Signed in successfully as {} (trusted session saved).",
-                            client.apple_id()
-                        );
+                let outcome = match client.authenticate(password.as_deref(), force).await {
+                    Ok(out) => out,
+                    Err(e) => {
+                        if used_cached_pw
+                            && matches!(e, icloud_rs::error::IcloudError::FailedLogin { .. })
+                        {
+                            let _ = session::delete_keyring_password(client.apple_id());
+                        }
+                        return Err(e.into());
                     }
+                };
+
+                let two_factor_verified = match outcome {
+                    LoginOutcome::Authenticated(_) => false,
                     LoginOutcome::TwoFactorRequired {
                         delivery,
                         trusted_phones,
                         mut bridge,
                     } => {
                         if bridge.is_some() {
-                            println!(
+                            eprintln!(
                                 "2FA prompt sent to your trusted Apple device(s) (mode: {delivery})."
                             );
                         } else {
-                            println!("Two-factor authentication required (mode: {delivery}).");
+                            eprintln!("Two-factor authentication required (mode: {delivery}).");
                         }
                         if !trusted_phones.is_empty() {
-                            println!("Trusted phone numbers available for SMS fallback:");
+                            eprintln!("Trusted phone numbers available for SMS fallback:");
                             for (idx, p) in trusted_phones.iter().enumerate() {
-                                println!(
+                                eprintln!(
                                     "  [{}] {}",
                                     idx + 1,
                                     p.number_with_dial_code.as_deref().unwrap_or("unknown")
                                 );
                             }
-                            let choice = prompt_2fa_code(
-                                "Enter 6-digit code from your Apple device (or type 'sms' to request SMS): ",
-                                true,
-                            )?;
-                            if choice.eq_ignore_ascii_case("sms") {
-                                let phone = &trusted_phones[0];
-                                client.request_sms_2fa(phone).await?;
-                                let sms_code =
-                                    prompt_2fa_code("Enter 6-digit SMS code: ", false)?;
-                                client.verify_sms_2fa(phone, &sms_code).await?;
-                            } else if let Some(ref mut b) = bridge {
-                                client.verify_bridge_2fa(b, &choice).await?;
+                            let prompt = if trusted_phones.len() > 1 {
+                                "Enter 6-digit code from your Apple device (or 'sms' / 'sms <N>'): "
                             } else {
-                                client.verify_trusted_device_2fa(&choice).await?;
+                                "Enter 6-digit code from your Apple device (or type 'sms' to request SMS): "
+                            };
+                            match prompt_2fa_code(prompt, trusted_phones.len())? {
+                                TwoFactorChoice::Sms(idx) => {
+                                    let phone = &trusted_phones[idx];
+                                    client.request_sms_2fa(phone).await?;
+                                    match prompt_2fa_code("Enter 6-digit SMS code: ", 0)? {
+                                        TwoFactorChoice::Code(sms_code) => {
+                                            client.verify_sms_2fa(phone, &sms_code).await?;
+                                        }
+                                        TwoFactorChoice::Sms(_) => unreachable!(),
+                                    }
+                                }
+                                TwoFactorChoice::Code(code) => {
+                                    if let Some(ref mut b) = bridge {
+                                        client.verify_bridge_2fa(b, &code).await?;
+                                    } else {
+                                        client.verify_trusted_device_2fa(&code).await?;
+                                    }
+                                }
                             }
                         } else {
-                            let code = prompt_2fa_code("Enter 6-digit 2FA code: ", false)?;
-                            if let Some(ref mut b) = bridge {
-                                client.verify_bridge_2fa(b, &code).await?;
-                            } else {
-                                client.verify_trusted_device_2fa(&code).await?;
+                            match prompt_2fa_code("Enter 6-digit 2FA code: ", 0)? {
+                                TwoFactorChoice::Code(code) => {
+                                    if let Some(ref mut b) = bridge {
+                                        client.verify_bridge_2fa(b, &code).await?;
+                                    } else {
+                                        client.verify_trusted_device_2fa(&code).await?;
+                                    }
+                                }
+                                TwoFactorChoice::Sms(_) => unreachable!(),
                             }
                         }
-                        println!(
-                            "2FA verified and trusted session saved to {}.",
-                            client.http().paths.dir.display()
-                        );
+                        true
                     }
+                };
+
+                // Save password to keyring ONLY after authentication (and any 2FA) succeeded.
+                let mut password_saved = false;
+                if save_password && let Some(ref pw) = entered_pw {
+                    session::set_keyring_password(client.apple_id(), pw)?;
+                    password_saved = true;
+                }
+
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "authenticated": true,
+                            "apple_id": client.apple_id(),
+                            "two_factor_verified": two_factor_verified,
+                            "password_saved": password_saved,
+                            "session_dir": client.http().paths.dir.display().to_string(),
+                        }))?
+                    );
+                } else if two_factor_verified {
+                    println!(
+                        "2FA verified and trusted session saved to {}.",
+                        client.http().paths.dir.display()
+                    );
+                } else {
+                    println!(
+                        "Signed in successfully as {} (trusted session saved).",
+                        client.apple_id()
+                    );
                 }
             }
             AuthCmd::Logout {
                 keep_trusted,
                 all_sessions,
+                keep_password,
             } => {
                 let _ = client.auth_status().await;
-                let remote = client.logout(keep_trusted, all_sessions).await?;
-                println!("Logged out (remote_confirmed={remote}, local session cleared).");
+                let outcome = client.logout(keep_trusted, all_sessions).await?;
+                let mut keyring_cleared = false;
+                let mut keyring_error: Option<String> = None;
+                if !keep_password {
+                    match session::delete_keyring_password(client.apple_id()) {
+                        Ok(()) => keyring_cleared = true,
+                        Err(e) => keyring_error = Some(e.to_string()),
+                    }
+                }
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "remote_status": outcome.remote_status,
+                            "remote_confirmed": outcome.remote_confirmed,
+                            "remote_error": outcome.remote_error,
+                            "local_cleared": outcome.local_cleared,
+                            "keyring_cleared": keyring_cleared,
+                            "keyring_error": keyring_error,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Logged out (remote_status={:?}, remote_confirmed={}, local_cleared={}, keyring_cleared={}).",
+                        outcome.remote_status,
+                        outcome.remote_confirmed,
+                        outcome.local_cleared,
+                        keyring_cleared,
+                    );
+                    if let Some(err) = &outcome.remote_error {
+                        eprintln!("Warning: {err}");
+                    }
+                    if let Some(err) = &keyring_error {
+                        eprintln!("Warning: failed to clear keyring password: {err}");
+                    }
+                }
             }
         },
         Commands::Doctor => {
@@ -816,7 +943,18 @@ async fn main() -> Result<()> {
                 }
                 DevicesCmd::Sound { device_id, subject } => {
                     svc.play_sound(&device_id, &subject).await?;
-                    println!("Play sound request sent to {device_id}.");
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": true,
+                                "device_id": device_id,
+                                "subject": subject,
+                            }))?
+                        );
+                    } else {
+                        println!("Play sound request sent to {device_id}.");
+                    }
                 }
             }
         }
@@ -973,19 +1111,35 @@ async fn main() -> Result<()> {
                 }
                 HideMyEmailCmd::Reserve { email, label, note } => {
                     let res = svc.reserve(&email, &label, &note).await?;
-                    println!("{}", serde_json::to_string_pretty(&res)?);
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!("Reserved Hide My Email alias {email} (label: {label}).");
+                    }
                 }
                 HideMyEmailCmd::Deactivate { anonymous_id } => {
                     let res = svc.set_active(&anonymous_id, false).await?;
-                    println!("{}", serde_json::to_string_pretty(&res)?);
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!("Deactivated Hide My Email alias {anonymous_id}.");
+                    }
                 }
                 HideMyEmailCmd::Reactivate { anonymous_id } => {
                     let res = svc.set_active(&anonymous_id, true).await?;
-                    println!("{}", serde_json::to_string_pretty(&res)?);
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!("Reactivated Hide My Email alias {anonymous_id}.");
+                    }
                 }
                 HideMyEmailCmd::Delete { anonymous_id } => {
                     let res = svc.delete(&anonymous_id).await?;
-                    println!("{}", serde_json::to_string_pretty(&res)?);
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!("Deleted Hide My Email alias {anonymous_id}.");
+                    }
                 }
             }
         }
@@ -1008,12 +1162,23 @@ async fn main() -> Result<()> {
                 }
                 DriveCmd::Download { remote_path, dest } => {
                     let bytes = svc.download(&remote_path, &dest).await?;
-                    println!(
-                        "Downloaded {} ({}) -> {}",
-                        remote_path,
-                        format_bytes(bytes),
-                        dest.display()
-                    );
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "remote_path": remote_path,
+                                "dest": dest.display().to_string(),
+                                "bytes": bytes,
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "Downloaded {} ({}) -> {}",
+                            remote_path,
+                            format_bytes(bytes),
+                            dest.display()
+                        );
+                    }
                 }
                 DriveCmd::Upload {
                     local_path,
@@ -1032,11 +1197,19 @@ async fn main() -> Result<()> {
                 }
                 DriveCmd::Mkdir { parent_path, name } => {
                     let res = svc.mkdir(&parent_path, &name).await?;
-                    println!("{}", serde_json::to_string_pretty(&res)?);
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!("Created folder '{name}' in '{parent_path}'.");
+                    }
                 }
                 DriveCmd::Delete { remote_path } => {
                     let res = svc.delete(&remote_path).await?;
-                    println!("{}", serde_json::to_string_pretty(&res)?);
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!("Moved '{remote_path}' to Trash.");
+                    }
                 }
                 DriveCmd::Sync {
                     local_dir,
@@ -1078,15 +1251,35 @@ async fn main() -> Result<()> {
                                 interval.max(5)
                             );
                         }
-                        watch_sync(&svc, &local_dir, &remote_folder, &opts, interval, |rep| {
-                            if json_out {
-                                if let Ok(s) = serde_json::to_string(rep) {
-                                    println!("{s}");
+                        watch_sync(
+                            &svc,
+                            &local_dir,
+                            &remote_folder,
+                            &opts,
+                            interval,
+                            |rep| {
+                                if json_out {
+                                    if let Ok(s) = serde_json::to_string(rep) {
+                                        println!("{s}");
+                                    }
+                                } else if rep.has_changes() || !rep.errors.is_empty() {
+                                    print_sync_report(rep);
                                 }
-                            } else if rep.has_changes() || !rep.errors.is_empty() {
-                                print_sync_report(rep);
-                            }
-                        })
+                            },
+                            |err| {
+                                if json_out {
+                                    println!(
+                                        "{}",
+                                        serde_json::json!({
+                                            "ok": false,
+                                            "error": err.to_string(),
+                                        })
+                                    );
+                                } else {
+                                    eprintln!("Sync pass error: {err}");
+                                }
+                            },
+                        )
                         .await?;
                     } else {
                         let rep = sync_once(&svc, &local_dir, &remote_folder, &opts).await?;
@@ -1144,12 +1337,24 @@ async fn main() -> Result<()> {
                         .download_url
                         .ok_or_else(|| anyhow::anyhow!("photo '{filename}' has no download URL"))?;
                     let bytes = svc.download(&url, &dest).await?;
-                    println!(
-                        "Downloaded {} ({}) -> {}",
-                        target.filename,
-                        format_bytes(bytes),
-                        dest.display()
-                    );
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "filename": target.filename,
+                                "id": target.id,
+                                "dest": dest.display().to_string(),
+                                "bytes": bytes,
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "Downloaded {} ({}) -> {}",
+                            target.filename,
+                            format_bytes(bytes),
+                            dest.display()
+                        );
+                    }
                 }
                 PhotosCmd::Upload { local_path } => {
                     let res = svc.upload(&local_path).await?;

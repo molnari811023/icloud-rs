@@ -6,6 +6,7 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::debug_log::sanitize_error_body;
 use crate::dlog;
 use crate::error::{IcloudError, Result};
 use crate::hsa2_bridge::{
@@ -30,6 +31,22 @@ pub struct TrustedPhone {
     pub number_with_dial_code: Option<String>,
     pub push_mode: Option<String>,
     pub non_fteu: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteLogoutStatus {
+    Succeeded,
+    Skipped,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogoutOutcome {
+    pub remote_status: RemoteLogoutStatus,
+    pub remote_confirmed: bool,
+    pub local_cleared: bool,
+    pub remote_error: Option<String>,
 }
 
 pub enum LoginOutcome {
@@ -116,7 +133,7 @@ pub async fn validate_token(http: &IcloudHttp) -> Result<Value> {
     if status >= 400 {
         return Err(IcloudError::Api {
             status,
-            message: text,
+            message: sanitize_error_body(&text),
         });
     }
     Ok(serde_json::from_str(&text)?)
@@ -144,7 +161,7 @@ pub async fn account_login_with_token(http: &IcloudHttp, require_trust: bool) ->
     if status >= 400 {
         return Err(IcloudError::Api {
             status,
-            message: text,
+            message: sanitize_error_body(&text),
         });
     }
     let data: Value = serde_json::from_str(&text)?;
@@ -215,7 +232,10 @@ pub async fn authenticate(
     if authz_status >= 400 {
         let body = resp.text().await.unwrap_or_default();
         return Err(IcloudError::FailedLogin {
-            message: format!("authorize/signin failed (HTTP {authz_status}): {body}"),
+            message: format!(
+                "authorize/signin failed (HTTP {authz_status}): {}",
+                sanitize_error_body(&body)
+            ),
             code: Some(authz_status as i64),
         });
     }
@@ -236,7 +256,10 @@ pub async fn authenticate(
     let text = resp.text().await?;
     if status >= 400 {
         return Err(IcloudError::FailedLogin {
-            message: format!("signin/init rejected (HTTP {status}): {text}"),
+            message: format!(
+                "signin/init rejected (HTTP {status}): {}",
+                sanitize_error_body(&text)
+            ),
             code: Some(status as i64),
         });
     }
@@ -329,17 +352,20 @@ pub async fn authenticate(
     }
     if status == 403 || status == 401 {
         if text.contains("-20209") {
-            return Err(IcloudError::AccountLocked(text));
+            return Err(IcloudError::AccountLocked(sanitize_error_body(&text)));
         }
         return Err(IcloudError::FailedLogin {
-            message: format!("invalid email/password (HTTP {status}): {text}"),
+            message: format!(
+                "invalid email/password (HTTP {status}): {}",
+                sanitize_error_body(&text)
+            ),
             code: Some(status as i64),
         });
     }
     if status >= 400 {
         return Err(IcloudError::Api {
             status,
-            message: text,
+            message: sanitize_error_body(&text),
         });
     }
 
@@ -453,10 +479,36 @@ pub async fn request_sms_2fa_code(http: &IcloudHttp, phone: &TrustedPhone) -> Re
         .await?;
     let status = resp.status().as_u16();
     let text = resp.text().await?;
-    if status >= 400 && status != 409 {
+    if status == 409 {
+        let parsed = serde_json::from_str::<Value>(&text).ok();
+        let has_service_errors = parsed
+            .as_ref()
+            .and_then(|v| v.get("serviceErrors"))
+            .and_then(Value::as_array)
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        let has_error_flag = parsed
+            .as_ref()
+            .and_then(|v| v.get("hasError"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let looks_sent = parsed.as_ref().is_some_and(|v| {
+            v.get("phoneNumberVerification").is_some()
+                || v.get("trustedPhoneNumber").is_some()
+                || v.get("securityCode").is_some()
+        });
+        if has_service_errors || has_error_flag || !looks_sent {
+            return Err(IcloudError::Api {
+                status,
+                message: format!("SMS 2FA request rejected: {}", sanitize_error_body(&text)),
+            });
+        }
+        return Ok(());
+    }
+    if status >= 400 {
         return Err(IcloudError::Api {
             status,
-            message: text,
+            message: sanitize_error_body(&text),
         });
     }
     Ok(())
@@ -479,13 +531,16 @@ pub async fn verify_trusted_device_code(http: &IcloudHttp, code: &str) -> Result
             .unwrap_or(false);
         if !valid {
             return Err(IcloudError::FailedLogin {
-                message: format!("invalid 2FA code (HTTP 409): {text}"),
+                message: format!("invalid 2FA code (HTTP 409): {}", sanitize_error_body(&text)),
                 code: Some(409),
             });
         }
     } else if status >= 400 {
         return Err(IcloudError::FailedLogin {
-            message: format!("2FA verification failed (HTTP {status}): {text}"),
+            message: format!(
+                "2FA verification failed (HTTP {status}): {}",
+                sanitize_error_body(&text)
+            ),
             code: Some(status as i64),
         });
     }
@@ -519,7 +574,10 @@ pub async fn verify_sms_code(http: &IcloudHttp, phone: &TrustedPhone, code: &str
             .unwrap_or(false);
         if !valid {
             return Err(IcloudError::FailedLogin {
-                message: format!("invalid SMS 2FA code (HTTP 409): {text}"),
+                message: format!(
+                    "invalid SMS 2FA code (HTTP 409): {}",
+                    sanitize_error_body(&text)
+                ),
                 code: Some(409),
             });
         }
@@ -527,7 +585,10 @@ pub async fn verify_sms_code(http: &IcloudHttp, phone: &TrustedPhone, code: &str
         dlog!("auth", "SMS code accepted with 412 repair session");
     } else if status >= 400 {
         return Err(IcloudError::FailedLogin {
-            message: format!("SMS 2FA verification failed (HTTP {status}): {text}"),
+            message: format!(
+                "SMS 2FA verification failed (HTTP {status}): {}",
+                sanitize_error_body(&text)
+            ),
             code: Some(status as i64),
         });
     }
@@ -546,7 +607,7 @@ pub async fn trust_session(http: &IcloudHttp) -> Result<Value> {
         let text = resp.text().await.unwrap_or_default();
         return Err(IcloudError::Api {
             status,
-            message: format!("2sv/trust failed: {text}"),
+            message: format!("2sv/trust failed: {}", sanitize_error_body(&text)),
         });
     }
     account_login_with_token(http, true).await
@@ -557,8 +618,11 @@ pub async fn logout(
     dsid: Option<&str>,
     keep_trusted: bool,
     all_sessions: bool,
-) -> Result<bool> {
+) -> Result<LogoutOutcome> {
+    let mut remote_status = RemoteLogoutStatus::Skipped;
     let mut remote_confirmed = false;
+    let mut remote_error: Option<String> = None;
+
     if let Some(dsid) = dsid
         && http.has_webauth_cookie()
     {
@@ -575,14 +639,43 @@ pub async fn logout(
         })
         .to_string();
         let url = format!("{}/logout", http.setup_endpoint);
-        if let Ok(resp) = http
+        match http
             .send(Method::POST, &url, &query, None, None, Some(payload))
             .await
-            && let Ok(val) = resp.json::<Value>().await
         {
-            remote_confirmed = val.get("success").and_then(Value::as_bool).unwrap_or(false);
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                match resp.json::<Value>().await {
+                    Ok(val) => {
+                        let ok = val.get("success").and_then(Value::as_bool).unwrap_or(false);
+                        if status < 400 && ok {
+                            remote_status = RemoteLogoutStatus::Succeeded;
+                            remote_confirmed = true;
+                        } else {
+                            remote_status = RemoteLogoutStatus::Failed;
+                            remote_error = Some(format!(
+                                "remote logout not confirmed (HTTP {status})"
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        remote_status = RemoteLogoutStatus::Failed;
+                        remote_error = Some(format!("failed to parse logout response: {e}"));
+                    }
+                }
+            }
+            Err(e) => {
+                remote_status = RemoteLogoutStatus::Failed;
+                remote_error = Some(format!("remote logout request failed: {e}"));
+            }
         }
     }
+
     http.clear_persistence()?;
-    Ok(remote_confirmed)
+    Ok(LogoutOutcome {
+        remote_status,
+        remote_confirmed,
+        local_cleared: true,
+        remote_error,
+    })
 }

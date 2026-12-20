@@ -27,6 +27,9 @@ pub enum IcloudError {
     #[error("CloudKit zone not found: {0}")]
     ZoneNotFound(String),
 
+    #[error("not found: {0}")]
+    NotFound(String),
+
     #[error("Apple API error (HTTP {status}): {message}")]
     Api { status: u16, message: String },
 

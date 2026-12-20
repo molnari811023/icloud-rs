@@ -18,9 +18,9 @@ struct DebugLogger {
     path: PathBuf,
 }
 
-pub fn default_log_path() -> PathBuf {
-    let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
-    base.join("icloud-rs").join("logs").join("debug.log")
+pub fn default_log_path() -> Option<PathBuf> {
+    let base = dirs::data_local_dir().or_else(|| dirs::home_dir().map(|h| h.join(".local/share")))?;
+    Some(base.join("icloud-rs").join("logs").join("debug.log"))
 }
 
 pub fn init(verbose: bool) {
@@ -29,20 +29,38 @@ pub fn init(verbose: bool) {
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         let enabled = verbose || env_enabled;
-        let path = default_log_path();
-        let file = if enabled {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
+        let path_opt = default_log_path();
+        let (path, file) = match (enabled, path_opt) {
+            (true, Some(path)) => {
+                let mut opened = None;
+                if let Some(parent) = path.parent()
+                    && fs::create_dir_all(parent).is_ok()
+                {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                    }
+                    let mut opts = OpenOptions::new();
+                    opts.create(true).append(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                    }
+                    if let Ok(f) = opts.open(&path) {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+                        }
+                        opened = Some(f);
+                    }
+                }
+                (path, opened)
             }
-            let opened = OpenOptions::new().create(true).append(true).open(&path).ok();
-            #[cfg(unix)]
-            if opened.is_some() {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-            }
-            opened
-        } else {
-            None
+            (_, Some(path)) => (path, None),
+            (_, None) => (PathBuf::new(), None),
         };
         DebugLogger {
             enabled,
@@ -62,10 +80,11 @@ pub fn log_path() -> PathBuf {
     LOGGER
         .get()
         .map(|l| l.path.clone())
-        .unwrap_or_else(default_log_path)
+        .or_else(default_log_path)
+        .unwrap_or_default()
 }
 
-/// Redact sensitive secrets before writing to logs.
+/// Redact sensitive secrets before writing to logs or error messages.
 pub fn redact(input: &str) -> String {
     let mut out = input.to_string();
     for key in [
@@ -77,6 +96,12 @@ pub fn redact(input: &str) -> String {
         "X-Apple-Session-Token",
         "X-Apple-TwoSV-Trust-Token",
         "X-APPLE-WEBAUTH-TOKEN",
+        "X-APPLE-WEBAUTH-VALIDATE",
+        "X-Apple-OAuth-Grant-Code",
+        "grant_code",
+        "Authorization",
+        "Cookie",
+        "Set-Cookie",
         "scnt",
         "m1",
         "m2",
@@ -86,6 +111,22 @@ pub fn redact(input: &str) -> String {
         }
     }
     out
+}
+
+/// Sanitize and truncate an API response body for safe inclusion in error messages.
+pub fn sanitize_error_body(input: &str) -> String {
+    let redacted = redact(input);
+    let compact: String = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    const MAX_LEN: usize = 240;
+    if compact.len() <= MAX_LEN {
+        compact
+    } else {
+        let mut end = MAX_LEN;
+        while !compact.is_char_boundary(end) && end > 0 {
+            end -= 1;
+        }
+        format!("{}...", &compact[..end])
+    }
 }
 
 fn mask_json_key(s: &str, key: &str) -> String {

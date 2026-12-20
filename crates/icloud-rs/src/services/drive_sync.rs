@@ -6,7 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use chrono::Utc;
@@ -16,6 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::dlog;
 use crate::error::{IcloudError, Result};
 use crate::services::drive::{DriveItem, DriveService};
+use crate::session::atomic_write_0600;
 
 pub const STATE_FILENAME: &str = ".icloud-rs-sync.json";
 const DEFAULT_GRACE_SECS: i64 = 120;
@@ -72,8 +74,9 @@ impl SyncStateFile {
     pub fn load(local_root: &Path, remote_root: &str) -> Self {
         let path = local_root.join(STATE_FILENAME);
         if let Ok(raw) = fs::read_to_string(&path)
-            && let Ok(parsed) = serde_json::from_str::<Self>(&raw)
+            && let Ok(mut parsed) = serde_json::from_str::<Self>(&raw)
         {
+            parsed.entries.retain(|k, _| is_safe_rel_path(k));
             return parsed;
         }
         Self {
@@ -85,12 +88,35 @@ impl SyncStateFile {
 
     pub fn save(&self, local_root: &Path) -> Result<()> {
         let path = local_root.join(STATE_FILENAME);
-        let tmp = local_root.join(format!("{STATE_FILENAME}.tmp"));
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(&tmp, json)?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
+        atomic_write_0600(&path, json.as_bytes())
     }
+}
+
+/// Validate that a relative sync path cannot escape `local_root` or `remote_root`.
+pub fn is_safe_rel_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') {
+        return false;
+    }
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return false;
+    }
+    let mut has_normal = false;
+    for comp in p.components() {
+        match comp {
+            Component::Normal(seg) => {
+                if seg.is_empty() {
+                    return false;
+                }
+                has_normal = true;
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) | Component::CurDir => {
+                return false;
+            }
+        }
+    }
+    has_normal
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -291,12 +317,23 @@ pub async fn sync_once(
     state.remote_root = remote_norm.clone();
     let now_ts = Utc::now().timestamp();
 
-    // Ensure remote root exists (if not `/`, try resolving it; create if missing and uploading).
-    if remote_norm != "/" && drive.resolve_path(&remote_norm).await.is_err() {
-        if !opts.dry_run && matches!(opts.direction, SyncDirection::Both | SyncDirection::Up) {
-            ensure_remote_dir_chain(drive, &remote_norm).await?;
-        } else if opts.dry_run {
-            dlog!("drive_sync", "Remote root '{remote_norm}' does not exist yet (dry-run)");
+    // Ensure remote root exists (if not `/`, try resolving it; create only on NotFound).
+    if remote_norm != "/" {
+        match drive.resolve_path(&remote_norm).await {
+            Ok(_) => {}
+            Err(IcloudError::NotFound(_)) => {
+                if !opts.dry_run
+                    && matches!(opts.direction, SyncDirection::Both | SyncDirection::Up)
+                {
+                    ensure_remote_dir_chain(drive, &remote_norm).await?;
+                } else if opts.dry_run {
+                    dlog!(
+                        "drive_sync",
+                        "Remote root '{remote_norm}' does not exist yet (dry-run)"
+                    );
+                }
+            }
+            Err(e) => return Err(e),
         }
     }
 
@@ -326,6 +363,12 @@ pub async fn sync_once(
     };
 
     for rel in &ordered {
+        if !is_safe_rel_path(rel) {
+            report
+                .errors
+                .push(format!("rejected unsafe relative path '{rel}'"));
+            continue;
+        }
         if is_excluded(rel, &opts.excludes) {
             continue;
         }
@@ -428,17 +471,27 @@ pub async fn sync_once(
                         continue;
                     }
                     if let Some(l) = local {
+                        // Refresh remote metadata after upload so next pass sees the new etag/drivewsid.
+                        let fresh = drive.resolve_path(&remote_full).await.ok();
+                        let new_etag = fresh
+                            .as_ref()
+                            .and_then(|f| f.etag.clone())
+                            .or_else(|| remote.and_then(|r| r.etag.clone()));
+                        let new_drivewsid = fresh
+                            .as_ref()
+                            .map(|f| f.drivewsid.clone())
+                            .or_else(|| remote.map(|r| r.drivewsid.clone()));
                         state.entries.insert(
                             rel.clone(),
                             SyncEntry {
                                 is_dir: false,
-                                remote_etag: remote.and_then(|r| r.etag.clone()),
-                                remote_drivewsid: remote.map(|r| r.drivewsid.clone()),
+                                remote_etag: new_etag,
+                                remote_drivewsid: new_drivewsid,
                                 size: l.size,
                                 local_mtime: l.mtime,
                                 local_sha256: local_sha,
                                 last_synced_ts: now_ts,
-                                seen_remotely: remote.is_some(),
+                                seen_remotely: fresh.is_some() || remote.is_some(),
                             },
                         );
                     }
@@ -481,14 +534,37 @@ pub async fn sync_once(
                 let conflict_rel = make_conflict_name(rel);
                 if !opts.dry_run {
                     let conflict_full = local_root.join(&conflict_rel);
+                    let mut conflict_preserved = false;
                     if local_full.is_file() {
-                        if let Err(e) = fs::rename(&local_full, &conflict_full) {
-                            report.errors.push(format!("conflict rename '{rel}': {e}"));
+                        // Copy first so the original file remains intact if conflict upload or download fails.
+                        if let Err(e) = fs::copy(&local_full, &conflict_full) {
+                            report.errors.push(format!("conflict backup copy '{rel}': {e}"));
                             continue;
                         }
                         let (parent_rel, _) = split_parent(&conflict_rel);
                         let parent_remote = join_remote(&remote_norm, parent_rel);
-                        let _ = drive.upload(&conflict_full, &parent_remote).await;
+                        if let Err(e) = drive.upload(&conflict_full, &parent_remote).await {
+                            report
+                                .errors
+                                .push(format!("conflict upload '{conflict_rel}' failed (kept local copy): {e}"));
+                            continue;
+                        }
+                        let conflict_sha = sha256_file(&conflict_full).ok();
+                        let conflict_size = fs::metadata(&conflict_full).map(|m| m.len()).unwrap_or(0);
+                        state.entries.insert(
+                            conflict_rel.clone(),
+                            SyncEntry {
+                                is_dir: false,
+                                remote_etag: None,
+                                remote_drivewsid: None,
+                                size: conflict_size,
+                                local_mtime: file_mtime(&conflict_full),
+                                local_sha256: conflict_sha,
+                                last_synced_ts: now_ts,
+                                seen_remotely: false,
+                            },
+                        );
+                        conflict_preserved = true;
                     }
                     if let Some(r) = remote
                         && !r.is_dir
@@ -511,7 +587,9 @@ pub async fn sync_once(
                                 );
                             }
                             Err(e) => {
-                                report.errors.push(format!("conflict download '{rel}': {e}"));
+                                report.errors.push(format!(
+                                    "conflict download '{rel}' failed (original local preserved={conflict_preserved}): {e}"
+                                ));
                                 continue;
                             }
                         }
@@ -555,22 +633,24 @@ pub async fn sync_once(
 }
 
 /// Continuously run `sync_once` every `interval_secs` seconds until Ctrl-C.
-pub async fn watch_sync<F>(
+pub async fn watch_sync<F, E>(
     drive: &DriveService<'_>,
     local_root: &Path,
     remote_root: &str,
     opts: &SyncOptions,
     interval_secs: u64,
     mut on_report: F,
+    mut on_error: E,
 ) -> Result<()>
 where
     F: FnMut(&SyncReport),
+    E: FnMut(&IcloudError),
 {
     let interval = Duration::from_secs(interval_secs.max(5));
     loop {
         match sync_once(drive, local_root, remote_root, opts).await {
             Ok(rep) => on_report(&rep),
-            Err(e) => eprintln!("Sync pass error: {e}"),
+            Err(e) => on_error(&e),
         }
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}
@@ -586,8 +666,12 @@ async fn ensure_remote_dir_chain(drive: &DriveService<'_>, remote_root: &str) ->
     let mut current = String::from("/");
     for seg in remote_root.trim_matches('/').split('/').filter(|s| !s.is_empty()) {
         let next = join_remote(&current, seg);
-        if drive.resolve_path(&next).await.is_err() {
-            drive.mkdir(&current, seg).await?;
+        match drive.resolve_path(&next).await {
+            Ok(_) => {}
+            Err(IcloudError::NotFound(_)) => {
+                drive.mkdir(&current, seg).await?;
+            }
+            Err(e) => return Err(e),
         }
         current = next;
     }
@@ -647,7 +731,8 @@ async fn crawl_remote(
     let mut out = BTreeMap::new();
     let root_item = match drive.resolve_path(remote_root).await {
         Ok(it) => it,
-        Err(_) => return Ok(out),
+        Err(IcloudError::NotFound(_)) => return Ok(out),
+        Err(e) => return Err(e),
     };
     let mut queue: Vec<(String, String)> = vec![(String::new(), root_item.drivewsid)];
     while let Some((prefix, drivewsid)) = queue.pop() {
@@ -763,9 +848,16 @@ fn file_mtime(path: &Path) -> i64 {
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
-    let data = fs::read(path).map_err(IcloudError::Io)?;
+    let mut file = fs::File::open(path).map_err(IcloudError::Io)?;
     let mut hasher = Sha256::new();
-    hasher.update(&data);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(IcloudError::Io)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
     Ok(hex::encode(hasher.finalize()))
 }
 
