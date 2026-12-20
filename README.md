@@ -54,27 +54,18 @@ Debug logging is **disabled by default**. Pass `-v` / `--verbose` (or set `ICLOU
 
 ## Arch Linux Installation
 
-### Option 1: Install from `molnar-repo` (Recommended)
+### Option 1: Install from AUR (Recommended, prebuilt)
 
-Add the following section to `/etc/pacman.conf`:
-
-```ini
-[molnar-repo]
-SigLevel = Optional TrustAll
-Server = https://molnari811023.github.io/arch-repo/$arch
-```
-
-Then refresh and install:
+Install [`icloud-rs-bin`](https://aur.archlinux.org/packages/icloud-rs-bin) with your AUR helper (no compilation required):
 
 ```bash
-sudo pacman -Sy icloud-rs
+yay -S icloud-rs-bin    # or: paru -S icloud-rs-bin
 ```
 
 ### Option 2: Build locally from source
 
 ```bash
-makepkg -Cf --clean
-sudo pacman -U icloud-rs-0.1.3-1-x86_64.pkg.tar.zst
+makepkg -Csi
 ```
 
 ## License
