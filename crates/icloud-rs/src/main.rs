@@ -2,7 +2,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 
 use icloud_rs::auth::LoginOutcome;
 use icloud_rs::{ClientConfig, IcloudClient, debug_log, session};
@@ -124,6 +124,12 @@ enum Commands {
     Invites {
         #[command(subcommand)]
         action: InvitesCmd,
+    },
+    /// Generate shell completion scripts (bash, zsh, fish, elvish, powershell)
+    #[command(after_help = "Examples:\n  icloud-rs completions bash > ~/.local/share/bash-completion/completions/icloud-rs\n  icloud-rs completions zsh > ~/.zfunc/_icloud-rs")]
+    Completions {
+        /// Target shell (bash, zsh, fish, elvish, powershell)
+        shell: clap_complete::Shell,
     },
 }
 
@@ -628,6 +634,18 @@ async fn main() {
 async fn run(cli: Cli) -> Result<()> {
     debug_log::init(cli.verbose);
 
+    if let Commands::Completions { shell } = cli.command {
+        let mut cmd = Cli::command();
+        let mut buf = Vec::new();
+        clap_complete::generate(shell, &mut cmd, "icloud-rs", &mut buf);
+        if let Err(e) = std::io::stdout().write_all(&buf)
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(e.into());
+        }
+        return Ok(());
+    }
+
     let apple_id = require_apple_id(&cli)?;
     let config = ClientConfig::new(&apple_id)
         .with_session_dir(cli.session_dir.clone())
@@ -1104,7 +1122,7 @@ async fn run(cli: Cli) -> Result<()> {
                 HideMyEmailCmd::Generate => {
                     let email = svc.generate().await?;
                     if cli.json {
-                        println!("{}", serde_json::json!({ "hme": email }));
+                        println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "hme": email }))?);
                     } else {
                         println!("{email}");
                     }
@@ -1665,6 +1683,7 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
+        Commands::Completions { .. } => unreachable!("handled before auth"),
     }
 
     Ok(())

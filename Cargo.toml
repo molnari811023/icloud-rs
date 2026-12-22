@@ -1,3 +1,14 @@
 [workspace]
 resolver = "3"
 members = ["crates/icloud-rs"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+
+[profile.release-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16

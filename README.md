@@ -46,6 +46,10 @@ icloud-rs -u you@icloud.com mail send --to friend@example.com --subject "Hi" --b
 icloud-rs --help
 icloud-rs notes --help
 icloud-rs mail send --help
+
+# Shell completions (bash / zsh / fish / elvish / powershell)
+icloud-rs completions bash > ~/.local/share/bash-completion/completions/icloud-rs
+icloud-rs completions zsh  > ~/.zfunc/_icloud-rs
 ```
 
 ## Debugging
